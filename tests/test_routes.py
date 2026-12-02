@@ -421,13 +421,14 @@ def test_saved_file_link_failure_has_safe_message(monkeypatch):
 
 
 @pytest.mark.parametrize('route,module', [('/v1/chunks', chunks_module), ('/v1/splits', splits_module)])
-def test_job_slot_covers_download_through_upload(monkeypatch, route, module):
+@pytest.mark.parametrize('job_limit', [2, 5])
+def test_job_slot_covers_download_through_upload(monkeypatch, route, module, job_limit):
     source = make_pdf(2)
-    monkeypatch.setattr(config, 'worker_concurrency', 2)
+    monkeypatch.setattr(config, 'worker_concurrency', job_limit)
 
     async def scenario():
         downloads = 0
-        first_two_downloaded = asyncio.Event()
+        admitted_jobs_downloaded = asyncio.Event()
         release_uploads = asyncio.Event()
 
         class SlowUploadClient:
@@ -437,8 +438,8 @@ def test_job_slot_covers_download_through_upload(monkeypatch, route, module):
             async def download_version_data(self, version_id):
                 nonlocal downloads
                 downloads += 1
-                if downloads == 2:
-                    first_two_downloaded.set()
+                if downloads == job_limit:
+                    admitted_jobs_downloaded.set()
                 return source
 
             async def upload_content_version(self, data, opts):
@@ -452,16 +453,16 @@ def test_job_slot_covers_download_through_upload(monkeypatch, route, module):
             payload['segments'] *= 2
         async with lifespan(app):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
-                tasks = [asyncio.create_task(client.post(route, headers=AUTH_HEADERS, json=payload)) for _ in range(5)]
+                tasks = [asyncio.create_task(client.post(route, headers=AUTH_HEADERS, json=payload)) for _ in range(job_limit + 3)]
                 try:
-                    await asyncio.wait_for(first_two_downloaded.wait(), timeout=2)
+                    await asyncio.wait_for(admitted_jobs_downloaded.wait(), timeout=2)
                     await asyncio.sleep(0.02)
-                    assert downloads == 2
+                    assert downloads == job_limit
                 finally:
                     release_uploads.set()
                     responses = await asyncio.gather(*tasks)
                 assert all(response.status_code == 200 for response in responses)
-                assert downloads == 5
+                assert downloads == job_limit + 3
 
     asyncio.run(scenario())
 
