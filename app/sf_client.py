@@ -1,13 +1,23 @@
 import json
 import logging
+import re
 from dataclasses import dataclass
 
 import httpx
+
+from .errors import ServiceError
 
 
 QUERY_TIMEOUT_SECONDS = 30.0
 DOWNLOAD_TIMEOUT_SECONDS = 60.0
 UPLOAD_TIMEOUT_SECONDS = 120.0
+SALESFORCE_ID_PATTERN = re.compile(r'[A-Za-z0-9]{15}(?:[A-Za-z0-9]{3})?')
+
+
+def validate_salesforce_id(record_id: str, error_code: str = 'INVALID_REQUEST') -> str:
+    if not isinstance(record_id, str) or SALESFORCE_ID_PATTERN.fullmatch(record_id) is None:
+        raise ServiceError(error_code)
+    return record_id
 
 
 @dataclass
@@ -40,25 +50,30 @@ class SalesforceFilesClient:
         self._auth_header = {'Authorization': f'Bearer {ctx.access_token}'}
 
     async def download_version_data(self, content_version_id: str) -> bytes:
+        validate_salesforce_id(content_version_id)
         url = f'{self._base_url}/sobjects/ContentVersion/{content_version_id}/VersionData'
         async with httpx.AsyncClient() as client:
             response = await client.get(url, headers=self._auth_header, timeout=DOWNLOAD_TIMEOUT_SECONDS)
 
-        if response.status_code != 200:
-            raise RuntimeError(f'Salesforce download failed ({response.status_code}): {response.text[:200]}')
+        if response.status_code in (403, 404):
+            raise ServiceError('SOURCE_NOT_FOUND')
+        self._check_response(response, 200, 'SOURCE_DOWNLOAD_FAILED')
 
         return response.content
 
     async def resolve_latest_version(self, content_document_id: str) -> str:
+        validate_salesforce_id(content_document_id)
         soql = f"SELECT Id FROM ContentVersion WHERE ContentDocumentId='{content_document_id}' AND IsLatest=true LIMIT 1"
-        records = await self._query_records(soql)
+        records = await self._query_records(soql, 'SOURCE_NOT_FOUND')
 
         if not records:
-            raise RuntimeError(f'No ContentVersion found for ContentDocument {content_document_id}')
+            raise ServiceError('SOURCE_NOT_FOUND')
 
-        return records[0]['Id']
+        return validate_salesforce_id(records[0]['Id'], 'SOURCE_NOT_FOUND')
 
     async def upload_content_version(self, data: bytes, opts: UploadOptions) -> UploadResult:
+        if opts.first_publish_location_id is not None:
+            validate_salesforce_id(opts.first_publish_location_id)
         metadata = {'Title': opts.title, 'PathOnClient': opts.file_name}
         if opts.first_publish_location_id:
             metadata['FirstPublishLocationId'] = opts.first_publish_location_id
@@ -76,37 +91,44 @@ class SalesforceFilesClient:
                 timeout=UPLOAD_TIMEOUT_SECONDS,
             )
 
-        if response.status_code != 201:
-            raise RuntimeError(f'ContentVersion upload failed ({response.status_code}): {response.text[:300]}')
+        self._check_response(response, 201, 'SF_UPLOAD_FAILED')
 
-        content_version_id = response.json()['id']
+        try:
+            content_version_id = validate_salesforce_id(response.json()['id'], 'SAVED_FILE_UNCONFIRMED')
+        except (ValueError, KeyError, TypeError) as exc:
+            self.log.exception('Saved file response could not be read')
+            raise ServiceError('SAVED_FILE_UNCONFIRMED') from exc
         content_document_id = await self._get_content_document_id(content_version_id)
         return UploadResult(content_version_id=content_version_id, content_document_id=content_document_id)
 
     async def _get_content_document_id(self, content_version_id: str) -> str:
+        validate_salesforce_id(content_version_id)
         soql = f"SELECT ContentDocumentId FROM ContentVersion WHERE Id='{content_version_id}'"
-        records = await self._query_records(soql)
+        records = await self._query_records(soql, 'SAVED_FILE_UNCONFIRMED')
 
-        if not records:
-            raise RuntimeError(f'Could not resolve ContentDocumentId for {content_version_id}')
+        if not records or not records[0].get('ContentDocumentId'):
+            raise ServiceError('SAVED_FILE_UNCONFIRMED')
 
-        return records[0]['ContentDocumentId']
+        return validate_salesforce_id(records[0]['ContentDocumentId'], 'SAVED_FILE_UNCONFIRMED')
 
-    async def move_to_folder(self, content_document_id: str, target_folder_id: str) -> None:
+    async def move_to_folder(self, content_document_id: str, target_folder_id: str) -> str | None:
+        validate_salesforce_id(content_document_id)
+        validate_salesforce_id(target_folder_id)
         soql = f"SELECT Id, ParentContentFolderId FROM ContentFolderMember WHERE ChildRecordId='{content_document_id}' LIMIT 1"
-        records = await self._query_records(soql)
+        records = await self._query_records(soql, 'FOLDER_MOVE_FAILED')
 
         if not records:
             self.log.warning('No ContentFolderMember found; file stays at library root')
-            return
+            return 'FOLDER_MOVE_FAILED'
 
         folder_member = records[0]
         if folder_member['ParentContentFolderId'] == target_folder_id:
             return
 
+        folder_member_id = validate_salesforce_id(folder_member['Id'], 'FOLDER_MOVE_FAILED')
         async with httpx.AsyncClient() as client:
             response = await client.patch(
-                f'{self._base_url}/sobjects/ContentFolderMember/{folder_member["Id"]}',
+                f'{self._base_url}/sobjects/ContentFolderMember/{folder_member_id}',
                 headers=self._auth_header,
                 json={'ParentContentFolderId': target_folder_id},
                 timeout=QUERY_TIMEOUT_SECONDS,
@@ -114,8 +136,11 @@ class SalesforceFilesClient:
 
         if not 200 <= response.status_code < 300:
             self.log.warning('ContentFolderMember move failed; file stays at library root', extra={'status': response.status_code})
+            return 'FOLDER_MOVE_FAILED'
 
     async def link_to_record(self, content_document_id: str, linked_entity_id: str, share_type: str = 'V') -> None:
+        validate_salesforce_id(content_document_id)
+        validate_salesforce_id(linked_entity_id)
         link = {
             'ContentDocumentId': content_document_id,
             'LinkedEntityId': linked_entity_id,
@@ -134,9 +159,9 @@ class SalesforceFilesClient:
         if response.status_code == 201 or 'DUPLICATE_VALUE' in response.text:
             return
 
-        raise RuntimeError(f'ContentDocumentLink failed ({response.status_code}): {response.text[:200]}')
+        self._check_response(response, 201, 'RECORD_LINK_FAILED')
 
-    async def _query_records(self, soql: str) -> list[dict]:
+    async def _query_records(self, soql: str, error_code: str) -> list[dict]:
         async with httpx.AsyncClient() as client:
             response = await client.get(
                 f'{self._base_url}/query',
@@ -145,7 +170,18 @@ class SalesforceFilesClient:
                 timeout=QUERY_TIMEOUT_SECONDS,
             )
 
-        if response.status_code != 200:
-            raise RuntimeError(f'Salesforce query failed ({response.status_code}): {response.text[:200]}')
+        self._check_response(response, 200, error_code)
 
-        return response.json().get('records', [])
+        try:
+            return response.json()['records']
+        except (ValueError, KeyError, TypeError) as exc:
+            self.log.exception('Salesforce query response could not be read')
+            raise ServiceError(error_code) from exc
+
+    def _check_response(self, response: httpx.Response, expected_status: int, error_code: str) -> None:
+        if response.status_code == expected_status:
+            return
+        self.log.error('Salesforce request failed: status=%s code=%s', response.status_code, error_code)
+        if response.status_code == 401:
+            raise ServiceError('SF_AUTH_FAILED')
+        raise ServiceError(error_code)

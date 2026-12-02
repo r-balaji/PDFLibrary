@@ -1,18 +1,42 @@
 import io
 import os
 
+import httpx
 import pikepdf
+import pytest
 from fastapi.testclient import TestClient
 
 os.environ.setdefault('PDF_SERVICE_API_KEY', 'dev-secret')
 
 from app.main import app  # noqa: E402
+from app.errors import ERRORS, ServiceError  # noqa: E402
 from app.sf_client import UploadResult  # noqa: E402
 import app.routes.chunks as chunks_module  # noqa: E402
 import app.routes.splits as splits_module  # noqa: E402
 
 
 AUTH_HEADERS = {'Authorization': 'Bearer dev-secret'}
+
+
+@pytest.mark.parametrize('route,module', [
+    ('/v1/chunks', chunks_module),
+    ('/v1/splits', splits_module),
+])
+def test_processing_errors_return_generic_message(monkeypatch, caplog, route, module):
+    async def fail_download(self, version_id):
+        raise RuntimeError('PRIVATE_DIAGNOSTIC /internal/pdf.py')
+
+    monkeypatch.setattr(module.SalesforceFilesClient, 'download_version_data', fail_download)
+    payload = {'jobId': 'error-test', 'sourceContentVersionId': '068000000000001AAA',
+               'sfInstanceUrl': 'https://example.my.salesforce.com', 'sfAccessToken': 'synthetic-token'}
+    if route == '/v1/splits':
+        payload['segments'] = [{'documentType': 'OTHER', 'pages': [1], 'fileName': 'synthetic.pdf'}]
+    with TestClient(app) as client:
+        response = client.post(route, headers=AUTH_HEADERS, json=payload)
+
+    assert response.status_code == 500
+    assert response.json() == {'code': 'UNEXPECTED_ERROR', 'detail': ERRORS['UNEXPECTED_ERROR'][1]}
+    assert 'PRIVATE_DIAGNOSTIC' in caplog.text
 
 
 def make_pdf(page_count: int) -> bytes:
@@ -37,7 +61,7 @@ class FakeChunksSalesforceClient:
         self.log = log
 
     async def download_version_data(self, content_version_id):
-        assert content_version_id == 'source-cv'
+        assert content_version_id == '068000000000001AAA'
         return make_pdf(14)
 
     async def upload_content_version(self, data, opts):
@@ -59,7 +83,7 @@ class FakeSplitsSalesforceClient:
         self.log = log
 
     async def download_version_data(self, content_version_id):
-        assert content_version_id == 'source-cv'
+        assert content_version_id == '068000000000001AAA'
         return make_pdf(5)
 
     async def upload_content_version(self, data, opts):
@@ -90,7 +114,7 @@ def test_auth_required_for_work_routes():
         response = client.post('/v1/chunks', json={})
 
     assert response.status_code == 401
-    assert response.json() == {'error': 'Unauthorized'}
+    assert response.json() == {'code': 'UNAUTHORIZED', 'detail': 'You are not authorized to use this service.'}
 
 
 def test_chunks_route_uploads_overlapping_chunks(monkeypatch):
@@ -100,10 +124,10 @@ def test_chunks_route_uploads_overlapping_chunks(monkeypatch):
     with TestClient(app) as client:
         response = client.post('/v1/chunks', headers=AUTH_HEADERS, json={
             'jobId': 'job-1',
-            'sourceContentVersionId': 'source-cv',
+            'sourceContentVersionId': '068000000000001AAA',
             'sfInstanceUrl': 'https://example.my.salesforce.com',
             'sfAccessToken': 'token',
-            'libraryId': 'library-id',
+            'libraryId': '058000000000001AAA',
         })
 
     assert response.status_code == 200
@@ -130,7 +154,7 @@ def test_chunks_route_uploads_overlapping_chunks(monkeypatch):
         'bundle_chunk_0.pdf',
         'bundle_chunk_1.pdf',
     ]
-    assert all(upload[1].first_publish_location_id == 'library-id' for upload in FakeChunksSalesforceClient.uploads)
+    assert all(upload[1].first_publish_location_id == '058000000000001AAA' for upload in FakeChunksSalesforceClient.uploads)
 
 
 def test_chunks_route_preserves_explicit_zero_overlap(monkeypatch):
@@ -140,7 +164,7 @@ def test_chunks_route_preserves_explicit_zero_overlap(monkeypatch):
     with TestClient(app) as client:
         response = client.post('/v1/chunks', headers=AUTH_HEADERS, json={
             'jobId': 'job-1',
-            'sourceContentVersionId': 'source-cv',
+            'sourceContentVersionId': '068000000000001AAA',
             'sfInstanceUrl': 'https://example.my.salesforce.com',
             'sfAccessToken': 'token',
             'chunkSize': 8,
@@ -159,7 +183,7 @@ def test_chunks_route_uses_max_chunk_bytes_when_present(monkeypatch):
     with TestClient(app) as client:
         response = client.post('/v1/chunks', headers=AUTH_HEADERS, json={
             'jobId': 'job-1',
-            'sourceContentVersionId': 'source-cv',
+            'sourceContentVersionId': '068000000000001AAA',
             'sfInstanceUrl': 'https://example.my.salesforce.com',
             'sfAccessToken': 'token',
             'chunkSize': 8,
@@ -182,12 +206,12 @@ def test_splits_route_uploads_moves_and_links_outputs(monkeypatch):
     with TestClient(app) as client:
         response = client.post('/v1/splits', headers=AUTH_HEADERS, json={
             'jobId': 'job-2',
-            'sourceContentVersionId': 'source-cv',
+            'sourceContentVersionId': '068000000000001AAA',
             'sfInstanceUrl': 'https://example.my.salesforce.com',
             'sfAccessToken': 'token',
-            'libraryId': 'library-id',
-            'targetFolderId': 'folder-id',
-            'linkToRecordId': 'loan-id',
+            'libraryId': '058000000000001AAA',
+            'targetFolderId': '07H000000000001AAA',
+            'linkToRecordId': '001000000000001AAA',
             'segments': [
                 {
                     'documentType': 'BANK_STATEMENT',
@@ -223,8 +247,8 @@ def test_splits_route_uploads_moves_and_links_outputs(monkeypatch):
         'BankStatement_Chase',
         'DriversLicense',
     ]
-    assert FakeSplitsSalesforceClient.moves == [('split-cd-1', 'folder-id'), ('split-cd-2', 'folder-id')]
-    assert FakeSplitsSalesforceClient.links == [('split-cd-1', 'loan-id'), ('split-cd-2', 'loan-id')]
+    assert FakeSplitsSalesforceClient.moves == [('split-cd-1', '07H000000000001AAA'), ('split-cd-2', '07H000000000001AAA')]
+    assert FakeSplitsSalesforceClient.links == [('split-cd-1', '001000000000001AAA'), ('split-cd-2', '001000000000001AAA')]
 
 
 def test_splits_route_rejects_pages_outside_source(monkeypatch):
@@ -233,7 +257,7 @@ def test_splits_route_rejects_pages_outside_source(monkeypatch):
     with TestClient(app) as client:
         response = client.post('/v1/splits', headers=AUTH_HEADERS, json={
             'jobId': 'job-2',
-            'sourceContentVersionId': 'source-cv',
+            'sourceContentVersionId': '068000000000001AAA',
             'sfInstanceUrl': 'https://example.my.salesforce.com',
             'sfAccessToken': 'token',
             'segments': [
@@ -246,4 +270,146 @@ def test_splits_route_rejects_pages_outside_source(monkeypatch):
         })
 
     assert response.status_code == 422
-    assert response.json()['detail'] == 'BankStatement_Chase.pdf has page(s) outside 1..5: [6]'
+    assert response.json() == {'code': 'PAGE_RANGE_INVALID', 'detail': ERRORS['PAGE_RANGE_INVALID'][1]}
+
+
+def error_payload(route):
+    payload = {'jobId': 'error-test', 'sourceContentVersionId': '068000000000001AAA',
+               'sfInstanceUrl': 'https://example.my.salesforce.com', 'sfAccessToken': 'synthetic-token'}
+    if route == '/v1/splits':
+        payload['segments'] = [{'documentType': 'OTHER', 'pages': [1], 'fileName': 'synthetic.pdf'}]
+    return payload
+
+
+@pytest.mark.parametrize('route,module', [('/v1/chunks', chunks_module), ('/v1/splits', splits_module)])
+@pytest.mark.parametrize('scenario,code', [
+    ('damaged', 'PDF_UNREADABLE'),
+    ('password', 'PDF_PASSWORD_REQUIRED'),
+    ('no_pages', 'PDF_NO_PAGES'),
+    ('too_large', 'SOURCE_TOO_LARGE'),
+    ('timeout', 'CONNECTION_TIMEOUT'),
+    ('connection', 'SOURCE_DOWNLOAD_FAILED'),
+    ('output', 'PDF_OUTPUT_FAILED'),
+    ('upload', 'SF_UPLOAD_FAILED'),
+])
+def test_processing_failure_messages(monkeypatch, route, module, scenario, code):
+    async def download(self, version_id):
+        if scenario == 'damaged':
+            return b'PRIVATE_DIAGNOSTIC not a PDF'
+        if scenario == 'timeout':
+            raise httpx.ReadTimeout('PRIVATE_DIAGNOSTIC')
+        if scenario == 'connection':
+            raise httpx.ConnectError('PRIVATE_DIAGNOSTIC')
+        if scenario == 'no_pages':
+            return make_pdf(0)
+        if scenario == 'password':
+            with pikepdf.open(io.BytesIO(make_pdf(1))) as pdf:
+                output = io.BytesIO()
+                pdf.save(output, encryption=pikepdf.Encryption(owner='test-owner', user='test-password'))
+                return output.getvalue()
+        return make_pdf(2)
+
+    def fail_output(*args):
+        raise ValueError('PRIVATE_DIAGNOSTIC')
+
+    async def fail_upload(self, data, opts):
+        raise httpx.ConnectError('PRIVATE_DIAGNOSTIC')
+
+    monkeypatch.setattr(module.SalesforceFilesClient, 'download_version_data', download)
+    if scenario == 'output':
+        operation = 'chunk_pdf' if route == '/v1/chunks' else 'split_by_pages'
+        monkeypatch.setattr(module, operation, fail_output)
+    if scenario == 'upload':
+        monkeypatch.setattr(module.SalesforceFilesClient, 'upload_content_version', fail_upload)
+    with TestClient(app) as client:
+        if scenario == 'too_large':
+            monkeypatch.setattr(app.state.config, 'max_source_bytes', 1)
+        response = client.post(route, headers=AUTH_HEADERS, json=error_payload(route))
+
+    assert response.status_code == ERRORS[code][0]
+    assert response.json() == {'code': code, 'detail': ERRORS[code][1]}
+    assert 'PRIVATE_DIAGNOSTIC' not in response.text
+
+
+@pytest.mark.parametrize('route', ['/v1/chunks', '/v1/splits'])
+def test_request_validation_hides_input_values(route):
+    payload = error_payload(route)
+    payload['sfAccessToken'] = {'private': 'PRIVATE_DIAGNOSTIC'}
+    with TestClient(app) as client:
+        response = client.post(route, headers=AUTH_HEADERS, json=payload)
+    assert response.status_code == 422
+    assert response.json() == {'code': 'INVALID_REQUEST', 'detail': ERRORS['INVALID_REQUEST'][1]}
+
+
+@pytest.mark.parametrize('route,field,module', [
+    ('/v1/chunks', 'sourceContentVersionId', chunks_module),
+    ('/v1/chunks', 'libraryId', chunks_module),
+    ('/v1/splits', 'sourceContentVersionId', splits_module),
+    ('/v1/splits', 'libraryId', splits_module),
+    ('/v1/splits', 'targetFolderId', splits_module),
+    ('/v1/splits', 'linkToRecordId', splits_module),
+])
+def test_invalid_request_ids_are_rejected_before_download(monkeypatch, route, field, module):
+    async def unexpected_download(self, version_id):
+        pytest.fail('Invalid request IDs must be rejected before downloading a file')
+
+    monkeypatch.setattr(module.SalesforceFilesClient, 'download_version_data', unexpected_download)
+    payload = error_payload(route)
+    payload[field] = "069000000000001' OR Id != null"
+    with TestClient(app) as client:
+        response = client.post(route, headers=AUTH_HEADERS, json=payload)
+    assert response.status_code == 422
+    assert response.json() == {'code': 'INVALID_REQUEST', 'detail': ERRORS['INVALID_REQUEST'][1]}
+
+
+@pytest.mark.parametrize('field,value', [('maxChunkBytes', 0), ('chunkSize', 0), ('overlap', -1)])
+def test_invalid_chunk_settings_have_safe_message(field, value):
+    payload = error_payload('/v1/chunks')
+    payload[field] = value
+    with TestClient(app) as client:
+        response = client.post('/v1/chunks', headers=AUTH_HEADERS, json=payload)
+    assert response.status_code == 422
+    assert response.json() == {'code': 'INVALID_REQUEST', 'detail': ERRORS['INVALID_REQUEST'][1]}
+
+
+@pytest.mark.parametrize('segments,code', [
+    ([], 'SPLIT_SEGMENTS_REQUIRED'),
+    ([{'documentType': 'OTHER', 'pages': [], 'fileName': 'synthetic.pdf'}], 'SEGMENT_PAGES_REQUIRED'),
+])
+def test_split_instructions_have_safe_messages(monkeypatch, segments, code):
+    monkeypatch.setattr(splits_module, 'SalesforceFilesClient', FakeSplitsSalesforceClient)
+    payload = error_payload('/v1/splits')
+    payload['segments'] = segments
+    with TestClient(app) as client:
+        response = client.post('/v1/splits', headers=AUTH_HEADERS, json=payload)
+    assert response.status_code == ERRORS[code][0]
+    assert response.json() == {'code': code, 'detail': ERRORS[code][1]}
+
+
+def test_saved_files_include_folder_warning(monkeypatch):
+    async def failed_move(self, content_document_id, target_folder_id):
+        return 'FOLDER_MOVE_FAILED'
+
+    monkeypatch.setattr(splits_module, 'SalesforceFilesClient', FakeSplitsSalesforceClient)
+    monkeypatch.setattr(FakeSplitsSalesforceClient, 'move_to_folder', failed_move)
+    payload = error_payload('/v1/splits')
+    payload['targetFolderId'] = '07H000000000001AAA'
+    with TestClient(app) as client:
+        response = client.post('/v1/splits', headers=AUTH_HEADERS, json=payload)
+    assert response.status_code == 200
+    assert len(response.json()['outputs']) == 1
+    assert response.json()['warnings'] == [{'code': 'FOLDER_MOVE_FAILED', 'detail': ERRORS['FOLDER_MOVE_FAILED'][1]}]
+
+
+def test_saved_file_link_failure_has_safe_message(monkeypatch):
+    async def failed_link(self, content_document_id, linked_entity_id):
+        raise ServiceError('RECORD_LINK_FAILED')
+
+    monkeypatch.setattr(splits_module, 'SalesforceFilesClient', FakeSplitsSalesforceClient)
+    monkeypatch.setattr(FakeSplitsSalesforceClient, 'link_to_record', failed_link)
+    payload = error_payload('/v1/splits')
+    payload['linkToRecordId'] = '001000000000001AAA'
+    with TestClient(app) as client:
+        response = client.post('/v1/splits', headers=AUTH_HEADERS, json=payload)
+    assert response.status_code == 502
+    assert response.json() == {'code': 'RECORD_LINK_FAILED', 'detail': ERRORS['RECORD_LINK_FAILED'][1]}

@@ -3,9 +3,10 @@ import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.exceptions import RequestValidationError
 
 from .config import load_config
+from .errors import ServiceError
 from .routes.chunks import router as chunks_router
 from .routes.splits import router as splits_router
 
@@ -27,12 +28,22 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan)
 
 
+@app.exception_handler(ServiceError)
+async def service_error_handler(request: Request, error: ServiceError):
+    return error.response()
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error_handler(request: Request, error: RequestValidationError):
+    return ServiceError('INVALID_REQUEST').response()
+
+
 @app.middleware('http')
 async def auth_middleware(request: Request, call_next):
     if request.url.path in ('/healthz', '/'):
         return await call_next(request)
     if request.headers.get('authorization', '') != f'Bearer {config.api_key}':
-        return JSONResponse(status_code=401, content={'error': 'Unauthorized'})
+        return ServiceError('UNAUTHORIZED').response()
     return await call_next(request)
 
 

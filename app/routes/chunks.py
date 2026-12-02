@@ -2,11 +2,14 @@ import asyncio
 import logging
 from typing import Optional
 
+import httpx
+import pikepdf
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+from ..errors import ServiceError
 from ..pdf_ops import chunk_pdf, compute_chunks, compute_chunks_by_size, get_page_count
-from ..sf_client import SalesforceContext, SalesforceFilesClient, UploadOptions
+from ..sf_client import SalesforceContext, SalesforceFilesClient, UploadOptions, validate_salesforce_id
 
 router = APIRouter()
 log = logging.getLogger(__name__)
@@ -19,9 +22,9 @@ class ChunkBody(BaseModel):
     sfAccessToken: str
     sfApiVersion: Optional[str] = '60.0'
     libraryId: Optional[str] = None
-    maxChunkBytes: Optional[int] = None
-    chunkSize: Optional[int] = 8
-    overlap: Optional[int] = None
+    maxChunkBytes: Optional[int] = Field(default=None, gt=0)
+    chunkSize: Optional[int] = Field(default=8, gt=0)
+    overlap: Optional[int] = Field(default=None, ge=0)
 
 
 class ChunkOutput(BaseModel):
@@ -44,20 +47,22 @@ async def chunks_route(body: ChunkBody, request: Request):
     )
     sf = SalesforceFilesClient(ctx, job_log)
 
+    failure_code = 'SOURCE_DOWNLOAD_FAILED'
     try:
+        for record_id in (body.sourceContentVersionId, body.libraryId):
+            if record_id is not None:
+                validate_salesforce_id(record_id)
         source_bytes = await sf.download_version_data(body.sourceContentVersionId)
 
         if len(source_bytes) > config.max_source_bytes:
-            raise HTTPException(
-                status_code=413,
-                detail=f'Source file too large ({len(source_bytes)} bytes; max {config.max_source_bytes})',
-            )
+            raise ServiceError('SOURCE_TOO_LARGE')
 
         async with request.app.state.pdf_semaphore:
             total_pages = await asyncio.to_thread(get_page_count, source_bytes)
         if total_pages < 1:
-            raise HTTPException(status_code=422, detail='Source PDF has no pages')
+            raise ServiceError('PDF_NO_PAGES')
 
+        failure_code = 'PDF_OUTPUT_FAILED'
         if body.maxChunkBytes is not None:
             overlap = body.overlap if body.overlap is not None else 0
             chunk_specs = compute_chunks_by_size(source_bytes, body.maxChunkBytes, overlap)
@@ -75,6 +80,7 @@ async def chunks_route(body: ChunkBody, request: Request):
             chunk_bytes_list = await asyncio.to_thread(chunk_pdf, source_bytes, chunk_specs)
 
         outputs = []
+        failure_code = 'SF_UPLOAD_FAILED'
         for spec, chunk_bytes in zip(chunk_specs, chunk_bytes_list):
             up = await sf.upload_content_version(chunk_bytes, UploadOptions(
                 title=f'bundle_chunk_{spec.chunk_index}',
@@ -94,6 +100,19 @@ async def chunks_route(body: ChunkBody, request: Request):
 
     except HTTPException:
         raise
+    except pikepdf.PasswordError as exc:
+        job_log.exception('PDF password is required')
+        raise ServiceError('PDF_PASSWORD_REQUIRED') from exc
+    except pikepdf.PdfError as exc:
+        job_log.exception('Source PDF could not be read')
+        raise ServiceError('PDF_UNREADABLE') from exc
+    except httpx.TimeoutException as exc:
+        job_log.exception('Salesforce connection timed out')
+        raise ServiceError('CONNECTION_TIMEOUT') from exc
+    except httpx.RequestError as exc:
+        job_log.exception('Salesforce connection failed')
+        raise ServiceError(failure_code) from exc
     except Exception as exc:
-        job_log.error(f'chunks failed: {exc}')
-        raise HTTPException(status_code=500, detail=str(exc))
+        job_log.exception('PDF chunk processing failed')
+        code = 'PDF_OUTPUT_FAILED' if failure_code == 'PDF_OUTPUT_FAILED' else 'UNEXPECTED_ERROR'
+        raise ServiceError(code) from exc
