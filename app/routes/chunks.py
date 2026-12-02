@@ -1,4 +1,3 @@
-import asyncio
 import logging
 from typing import Optional
 
@@ -8,7 +7,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from ..errors import ServiceError
-from ..pdf_ops import chunk_pdf, compute_chunks, compute_chunks_by_size, get_page_count
+from ..pdf_ops import compute_chunks, compute_chunks_by_size, extract_pages, get_page_count, run_pdf_work
 from ..sf_client import SalesforceContext, SalesforceFilesClient, UploadOptions, validate_salesforce_id
 
 router = APIRouter()
@@ -52,51 +51,54 @@ async def chunks_route(body: ChunkBody, request: Request):
         for record_id in (body.sourceContentVersionId, body.libraryId):
             if record_id is not None:
                 validate_salesforce_id(record_id)
-        source_bytes = await sf.download_version_data(body.sourceContentVersionId)
-
-        if len(source_bytes) > config.max_source_bytes:
-            raise ServiceError('SOURCE_TOO_LARGE')
-
         async with request.app.state.pdf_semaphore:
-            total_pages = await asyncio.to_thread(get_page_count, source_bytes)
-        if total_pages < 1:
-            raise ServiceError('PDF_NO_PAGES')
+            try:
+                source_bytes = await sf.download_version_data(body.sourceContentVersionId)
+                if len(source_bytes) > config.max_source_bytes:
+                    raise ServiceError('SOURCE_TOO_LARGE')
 
-        failure_code = 'PDF_OUTPUT_FAILED'
-        if body.maxChunkBytes is not None:
-            overlap = body.overlap if body.overlap is not None else 0
-            chunk_specs = compute_chunks_by_size(source_bytes, body.maxChunkBytes, overlap)
-            job_log.info(
-                f'computed {len(chunk_specs)} byte-sized chunks from '
-                f'{total_pages} pages with maxChunkBytes={body.maxChunkBytes}'
-            )
-        else:
-            overlap = body.overlap if body.overlap is not None else 2
-            chunk_size = body.chunkSize if body.chunkSize is not None else 8
-            chunk_specs = compute_chunks(total_pages, chunk_size, overlap)
-            job_log.info(f'computed {len(chunk_specs)} page-sized chunks from {total_pages} pages')
+                total_pages = await run_pdf_work(get_page_count, source_bytes)
+                if total_pages < 1:
+                    raise ServiceError('PDF_NO_PAGES')
 
-        async with request.app.state.pdf_semaphore:
-            chunk_bytes_list = await asyncio.to_thread(chunk_pdf, source_bytes, chunk_specs)
+                failure_code = 'PDF_OUTPUT_FAILED'
+                if body.maxChunkBytes is not None:
+                    overlap = body.overlap if body.overlap is not None else 0
+                    chunk_specs = await run_pdf_work(compute_chunks_by_size, source_bytes, body.maxChunkBytes, overlap)
+                    job_log.info(
+                        f'computed {len(chunk_specs)} byte-sized chunks from '
+                        f'{total_pages} pages with maxChunkBytes={body.maxChunkBytes}'
+                    )
+                else:
+                    overlap = body.overlap if body.overlap is not None else 2
+                    chunk_size = body.chunkSize if body.chunkSize is not None else 8
+                    chunk_specs = compute_chunks(total_pages, chunk_size, overlap)
+                    job_log.info(f'computed {len(chunk_specs)} page-sized chunks from {total_pages} pages')
 
-        outputs = []
-        failure_code = 'SF_UPLOAD_FAILED'
-        for spec, chunk_bytes in zip(chunk_specs, chunk_bytes_list):
-            up = await sf.upload_content_version(chunk_bytes, UploadOptions(
-                title=f'bundle_chunk_{spec.chunk_index}',
-                file_name=f'bundle_chunk_{spec.chunk_index}.pdf',
-                first_publish_location_id=body.libraryId,
-            ))
-            outputs.append(ChunkOutput(
-                chunkIndex=spec.chunk_index,
-                contentDocumentId=up.content_document_id,
-                contentVersionId=up.content_version_id,
-                pageOffset=spec.start_page,
-                pageCount=spec.end_page - spec.start_page + 1,
-            ))
+                outputs = []
+                for spec in chunk_specs:
+                    failure_code = 'PDF_OUTPUT_FAILED'
+                    chunk_bytes = await run_pdf_work(extract_pages, source_bytes, range(spec.start_page, spec.end_page + 1))
+                    failure_code = 'SF_UPLOAD_FAILED'
+                    up = await sf.upload_content_version(chunk_bytes, UploadOptions(
+                        title=f'bundle_chunk_{spec.chunk_index}',
+                        file_name=f'bundle_chunk_{spec.chunk_index}.pdf',
+                        first_publish_location_id=body.libraryId,
+                    ))
+                    chunk_bytes = None
+                    outputs.append(ChunkOutput(
+                        chunkIndex=spec.chunk_index,
+                        contentDocumentId=up.content_document_id,
+                        contentVersionId=up.content_version_id,
+                        pageOffset=spec.start_page,
+                        pageCount=spec.end_page - spec.start_page + 1,
+                    ))
 
-        job_log.info(f'{len(outputs)} chunks uploaded')
-        return {'totalPages': total_pages, 'chunks': [o.model_dump() for o in outputs]}
+                job_log.info(f'{len(outputs)} chunks uploaded')
+                return {'totalPages': total_pages, 'chunks': [o.model_dump() for o in outputs]}
+            finally:
+                source_bytes = None
+                chunk_bytes = None
 
     except HTTPException:
         raise

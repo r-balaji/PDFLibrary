@@ -68,6 +68,8 @@ Health check:
 curl http://localhost:8080/healthz
 ```
 
+The health response includes the short Render build revision and the active PDF job limit.
+
 ## Configuration
 
 | Env var | Required | Default | Notes |
@@ -75,8 +77,19 @@ curl http://localhost:8080/healthz
 | `PDF_SERVICE_API_KEY` | yes | none | Shared secret expected in the `Authorization` header. |
 | `PORT` | no | `8080` | Used by Render/Docker. |
 | `LOG_LEVEL` | no | `info` | Python logging level. |
-| `WORKER_CONCURRENCY` | no | `2` | Max concurrent PDF CPU work inside this process. |
+| `WORKER_CONCURRENCY` | no | `2` | Max in-flight PDF jobs, including download, processing, and upload; not the thread-pool size. |
 | `MAX_SOURCE_BYTES` | no | `104857600` | Defensive source PDF size cap. |
+
+The job limit is acquired before downloading a PDF and held until its outputs
+finish uploading. Waiting requests do not download their source files yet.
+PDF work runs off the event loop, and outputs are created and uploaded one at
+a time to reduce peak memory.
+
+This is an in-process wait, not a durable queue. Large bursts can still exceed
+caller or gateway timeouts. An upload can also succeed before a later step
+fails, so retrying a whole request can create duplicate files. Size the instance
+and concurrency limit using representative load tests; a value of two is not a
+guarantee that every supported file fits every instance type.
 
 ## Deploy
 

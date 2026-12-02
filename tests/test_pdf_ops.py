@@ -1,9 +1,11 @@
+import asyncio
 import io
+import threading
 
 import pikepdf
 import pytest
 
-from app.pdf_ops import ChunkSpec, chunk_pdf, compute_chunks, compute_chunks_by_size, get_page_count, split_by_pages
+from app.pdf_ops import ChunkSpec, chunk_pdf, compute_chunks, compute_chunks_by_size, extract_pages, get_page_count, run_pdf_work, split_by_pages
 
 
 def make_pdf(page_count: int) -> bytes:
@@ -74,6 +76,19 @@ class TestComputeChunksBySize:
     def test_zero_or_missing_byte_target_returns_empty(self):
         assert compute_chunks_by_size(make_pdf(2), 0, 0) == []
 
+    @pytest.mark.parametrize('pages_per_chunk', [1, 2, 3, 5])
+    def test_incremental_sizing_respects_saved_output_size(self, pages_per_chunk):
+        source = make_pdf(7)
+        target = len(extract_pages(source, range(1, pages_per_chunk + 1)))
+        specs = compute_chunks_by_size(source, target, 0)
+        pages = []
+        for spec in specs:
+            page_numbers = list(range(spec.start_page, spec.end_page + 1))
+            pages.extend(page_numbers)
+            output = extract_pages(source, page_numbers)
+            assert len(output) <= target or len(page_numbers) == 1
+        assert pages == list(range(1, 8))
+
 
 class TestGetPageCount:
     def test_returns_page_count(self):
@@ -115,6 +130,45 @@ class TestSplitByPages:
         assert get_page_count(outs[1]) == 3
 
     def test_preserves_page_order_as_given(self):
-        source = make_pdf(5)
+        with pikepdf.open(io.BytesIO(make_pdf(5))) as pdf, io.BytesIO() as buffer:
+            for index, page in enumerate(pdf.pages):
+                page.MediaBox = [0, 0, 100 + index, 200]
+            pdf.save(buffer)
+            source = buffer.getvalue()
         outs = split_by_pages(source, [{'pages': [5, 1]}])
         assert get_page_count(outs[0]) == 2
+        for output in (outs[0], extract_pages(source, [5, 1])):
+            with pikepdf.open(io.BytesIO(output)) as pdf:
+                assert [int(page.MediaBox[2]) for page in pdf.pages] == [104, 100]
+
+
+def test_cancelled_pdf_work_waits_for_the_worker():
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def work():
+        started.set()
+        release.wait(timeout=5)
+        finished.set()
+
+    async def scenario():
+        task = asyncio.create_task(run_pdf_work(work))
+        try:
+            async def wait_for_worker():
+                while not started.is_set():
+                    await asyncio.sleep(0.001)
+            await asyncio.wait_for(wait_for_worker(), timeout=2)
+            task.cancel()
+            await asyncio.sleep(0.01)
+            assert not task.done()
+            assert not finished.is_set()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=2)
+            assert finished.is_set()
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(scenario())

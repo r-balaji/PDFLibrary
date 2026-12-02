@@ -87,7 +87,7 @@ Do not sanitize by removing class-name prefixes with a regular expression. The r
 
 ## Verification
 
-The existing Python route, PDF-operation, and Salesforce-client test files use synthetic PDFs and mocked network responses only. The focused run passes 97 tests, including valid ID formats and rejection of injection-shaped IDs before outbound requests. Bandit is not installed locally, so a scanner rerun remains pending. The service has not been deployed.
+The existing Python route, PDF-operation, and Salesforce-client test files use synthetic PDFs and mocked network responses only. The focused run passes 106 tests, including ID validation, whole-job concurrency admission, sequential output uploads, and cancellation cleanup. Bandit is not installed locally, so a scanner rerun remains pending. Deployment and live load-test evidence are recorded separately in the performance results.
 
 For Salesforce, update existing tests to cover:
 

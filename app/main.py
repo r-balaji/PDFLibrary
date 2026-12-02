@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -49,7 +50,9 @@ async def auth_middleware(request: Request, call_next):
 
 @app.get('/healthz')
 async def healthz():
-    return {'ok': True, 'name': 'pdf-lib-service', 'version': '0.1.0'}
+    return {'ok': True, 'name': 'pdf-lib-service', 'version': '0.1.0',
+            'revision': os.environ.get('RENDER_GIT_COMMIT', '')[:12],
+            'workerConcurrency': max(1, config.worker_concurrency)}
 
 
 @app.get('/')

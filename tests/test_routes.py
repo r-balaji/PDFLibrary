@@ -1,5 +1,7 @@
+import asyncio
 import io
 import os
+import threading
 
 import httpx
 import pikepdf
@@ -8,7 +10,7 @@ from fastapi.testclient import TestClient
 
 os.environ.setdefault('PDF_SERVICE_API_KEY', 'dev-secret')
 
-from app.main import app  # noqa: E402
+from app.main import app, config, lifespan  # noqa: E402
 from app.errors import ERRORS, ServiceError  # noqa: E402
 from app.sf_client import UploadResult  # noqa: E402
 import app.routes.chunks as chunks_module  # noqa: E402
@@ -101,12 +103,15 @@ class FakeSplitsSalesforceClient:
         self.__class__.links.append((content_document_id, linked_entity_id))
 
 
-def test_healthz_is_public():
+def test_healthz_is_public(monkeypatch):
+    monkeypatch.setenv('RENDER_GIT_COMMIT', '0123456789abcdef')
     with TestClient(app) as client:
         response = client.get('/healthz')
 
     assert response.status_code == 200
     assert response.json()['ok'] is True
+    assert response.json()['revision'] == '0123456789ab'
+    assert response.json()['workerConcurrency'] == max(1, config.worker_concurrency)
 
 
 def test_auth_required_for_work_routes():
@@ -317,8 +322,7 @@ def test_processing_failure_messages(monkeypatch, route, module, scenario, code)
 
     monkeypatch.setattr(module.SalesforceFilesClient, 'download_version_data', download)
     if scenario == 'output':
-        operation = 'chunk_pdf' if route == '/v1/chunks' else 'split_by_pages'
-        monkeypatch.setattr(module, operation, fail_output)
+        monkeypatch.setattr(module, 'extract_pages', fail_output)
     if scenario == 'upload':
         monkeypatch.setattr(module.SalesforceFilesClient, 'upload_content_version', fail_upload)
     with TestClient(app) as client:
@@ -329,6 +333,7 @@ def test_processing_failure_messages(monkeypatch, route, module, scenario, code)
     assert response.status_code == ERRORS[code][0]
     assert response.json() == {'code': code, 'detail': ERRORS[code][1]}
     assert 'PRIVATE_DIAGNOSTIC' not in response.text
+    assert app.state.pdf_semaphore._value == config.worker_concurrency
 
 
 @pytest.mark.parametrize('route', ['/v1/chunks', '/v1/splits'])
@@ -413,3 +418,94 @@ def test_saved_file_link_failure_has_safe_message(monkeypatch):
         response = client.post('/v1/splits', headers=AUTH_HEADERS, json=payload)
     assert response.status_code == 502
     assert response.json() == {'code': 'RECORD_LINK_FAILED', 'detail': ERRORS['RECORD_LINK_FAILED'][1]}
+
+
+@pytest.mark.parametrize('route,module', [('/v1/chunks', chunks_module), ('/v1/splits', splits_module)])
+def test_job_slot_covers_download_through_upload(monkeypatch, route, module):
+    source = make_pdf(2)
+    monkeypatch.setattr(config, 'worker_concurrency', 2)
+
+    async def scenario():
+        downloads = 0
+        first_two_downloaded = asyncio.Event()
+        release_uploads = asyncio.Event()
+
+        class SlowUploadClient:
+            def __init__(self, ctx, log):
+                pass
+
+            async def download_version_data(self, version_id):
+                nonlocal downloads
+                downloads += 1
+                if downloads == 2:
+                    first_two_downloaded.set()
+                return source
+
+            async def upload_content_version(self, data, opts):
+                await release_uploads.wait()
+                return UploadResult('068000000000002AAA', '069000000000002AAA')
+
+        monkeypatch.setattr(module, 'SalesforceFilesClient', SlowUploadClient)
+        payload = error_payload(route)
+        payload.update({'chunkSize': 1, 'overlap': 0})
+        if route == '/v1/splits':
+            payload['segments'] *= 2
+        async with lifespan(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+                tasks = [asyncio.create_task(client.post(route, headers=AUTH_HEADERS, json=payload)) for _ in range(5)]
+                try:
+                    await asyncio.wait_for(first_two_downloaded.wait(), timeout=2)
+                    await asyncio.sleep(0.02)
+                    assert downloads == 2
+                finally:
+                    release_uploads.set()
+                    responses = await asyncio.gather(*tasks)
+                assert all(response.status_code == 200 for response in responses)
+                assert downloads == 5
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('route,module', [('/v1/chunks', chunks_module), ('/v1/splits', splits_module)])
+def test_pdf_work_is_threaded_and_outputs_are_uploaded_one_at_a_time(monkeypatch, route, module):
+    source = make_pdf(2)
+    events = []
+    loop_thread = []
+    original_extract = module.extract_pages
+    target = len(original_extract(source, [1]))
+
+    def extract(data, pages):
+        assert threading.get_ident() != loop_thread[0]
+        events.append('extract')
+        return original_extract(data, pages)
+
+    class OrderedClient:
+        def __init__(self, ctx, log):
+            pass
+
+        async def download_version_data(self, version_id):
+            loop_thread.append(threading.get_ident())
+            return source
+
+        async def upload_content_version(self, data, opts):
+            events.append('upload')
+            return UploadResult('068000000000002AAA', '069000000000002AAA')
+
+    monkeypatch.setattr(module, 'SalesforceFilesClient', OrderedClient)
+    monkeypatch.setattr(module, 'extract_pages', extract)
+    if route == '/v1/chunks':
+        original_compute = module.compute_chunks_by_size
+
+        def compute(*args):
+            assert threading.get_ident() != loop_thread[0]
+            return original_compute(*args)
+
+        monkeypatch.setattr(module, 'compute_chunks_by_size', compute)
+    payload = error_payload(route)
+    payload.update({'maxChunkBytes': target, 'overlap': 0})
+    if route == '/v1/splits':
+        payload['segments'] *= 2
+    with TestClient(app) as client:
+        response = client.post(route, headers=AUTH_HEADERS, json=payload)
+    assert response.status_code == 200
+    assert events == ['extract', 'upload', 'extract', 'upload']

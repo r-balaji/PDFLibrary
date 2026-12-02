@@ -1,4 +1,3 @@
-import asyncio
 import logging
 from typing import List, Optional
 
@@ -8,7 +7,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
 from ..errors import ServiceError
-from ..pdf_ops import get_page_count, split_by_pages
+from ..pdf_ops import extract_pages, get_page_count, run_pdf_work
 from ..sf_client import SalesforceContext, SalesforceFilesClient, UploadOptions, validate_salesforce_id
 
 router = APIRouter()
@@ -63,64 +62,62 @@ async def splits_route(body: SplitBody, request: Request):
         for record_id in (body.sourceContentVersionId, body.libraryId, body.targetFolderId, body.linkToRecordId):
             if record_id is not None:
                 validate_salesforce_id(record_id)
-        source_bytes = await sf.download_version_data(body.sourceContentVersionId)
-
-        if len(source_bytes) > config.max_source_bytes:
-            raise ServiceError('SOURCE_TOO_LARGE')
-
         async with request.app.state.pdf_semaphore:
-            total_pages = await asyncio.to_thread(get_page_count, source_bytes)
-        if total_pages < 1:
-            raise ServiceError('PDF_NO_PAGES')
+            try:
+                source_bytes = await sf.download_version_data(body.sourceContentVersionId)
+                if len(source_bytes) > config.max_source_bytes:
+                    raise ServiceError('SOURCE_TOO_LARGE')
 
-        for seg in body.segments:
-            if not seg.pages:
-                raise ServiceError('SEGMENT_PAGES_REQUIRED')
-            invalid_pages = [p for p in seg.pages if p < 1 or p > total_pages]
-            if invalid_pages:
-                raise ServiceError('PAGE_RANGE_INVALID')
+                total_pages = await run_pdf_work(get_page_count, source_bytes)
+                if total_pages < 1:
+                    raise ServiceError('PDF_NO_PAGES')
 
-        failure_code = 'PDF_OUTPUT_FAILED'
-        async with request.app.state.pdf_semaphore:
-            sliced = await asyncio.to_thread(
-                split_by_pages,
-                source_bytes,
-                [{'pages': s.pages} for s in body.segments],
-            )
+                for seg in body.segments:
+                    if not seg.pages:
+                        raise ServiceError('SEGMENT_PAGES_REQUIRED')
+                    invalid_pages = [p for p in seg.pages if p < 1 or p > total_pages]
+                    if invalid_pages:
+                        raise ServiceError('PAGE_RANGE_INVALID')
 
-        outputs = []
-        warnings = []
-        for seg, seg_bytes in zip(body.segments, sliced):
-            title = seg.fileName[:-4] if seg.fileName.lower().endswith('.pdf') else seg.fileName
-            failure_code = 'SF_UPLOAD_FAILED'
-            up = await sf.upload_content_version(seg_bytes, UploadOptions(
-                title=title,
-                file_name=seg.fileName,
-                first_publish_location_id=body.libraryId,
-            ))
-            if body.targetFolderId:
-                failure_code = 'FOLDER_MOVE_FAILED'
-                warning_code = await sf.move_to_folder(up.content_document_id, body.targetFolderId)
-                if warning_code and warning_code not in warnings:
-                    warnings.append(warning_code)
-            if body.linkToRecordId:
-                failure_code = 'RECORD_LINK_FAILED'
-                await sf.link_to_record(up.content_document_id, body.linkToRecordId)
-            outputs.append(SplitOutput(
-                fileName=seg.fileName,
-                contentDocumentId=up.content_document_id,
-                contentVersionId=up.content_version_id,
-                documentType=seg.documentType,
-                pages=seg.pages,
-            ))
+                outputs = []
+                warnings = []
+                for seg in body.segments:
+                    failure_code = 'PDF_OUTPUT_FAILED'
+                    seg_bytes = await run_pdf_work(extract_pages, source_bytes, seg.pages)
+                    title = seg.fileName[:-4] if seg.fileName.lower().endswith('.pdf') else seg.fileName
+                    failure_code = 'SF_UPLOAD_FAILED'
+                    up = await sf.upload_content_version(seg_bytes, UploadOptions(
+                        title=title,
+                        file_name=seg.fileName,
+                        first_publish_location_id=body.libraryId,
+                    ))
+                    seg_bytes = None
+                    if body.targetFolderId:
+                        failure_code = 'FOLDER_MOVE_FAILED'
+                        warning_code = await sf.move_to_folder(up.content_document_id, body.targetFolderId)
+                        if warning_code and warning_code not in warnings:
+                            warnings.append(warning_code)
+                    if body.linkToRecordId:
+                        failure_code = 'RECORD_LINK_FAILED'
+                        await sf.link_to_record(up.content_document_id, body.linkToRecordId)
+                    outputs.append(SplitOutput(
+                        fileName=seg.fileName,
+                        contentDocumentId=up.content_document_id,
+                        contentVersionId=up.content_version_id,
+                        documentType=seg.documentType,
+                        pages=seg.pages,
+                    ))
 
-        job_log.info(f'{len(outputs)} splits uploaded')
-        result = {'outputs': [o.model_dump() for o in outputs]}
-        if warnings:
-            result['warnings'] = []
-            for code in warnings:
-                result['warnings'].append({'code': code, 'detail': ServiceError(code).detail})
-        return result
+                job_log.info(f'{len(outputs)} splits uploaded')
+                result = {'outputs': [o.model_dump() for o in outputs]}
+                if warnings:
+                    result['warnings'] = []
+                    for code in warnings:
+                        result['warnings'].append({'code': code, 'detail': ServiceError(code).detail})
+                return result
+            finally:
+                source_bytes = None
+                seg_bytes = None
 
     except HTTPException:
         raise
