@@ -1,3 +1,4 @@
+import io
 import json
 import logging
 import re
@@ -53,13 +54,16 @@ class SalesforceFilesClient:
         validate_salesforce_id(content_version_id)
         url = f'{self._base_url}/sobjects/ContentVersion/{content_version_id}/VersionData'
         async with httpx.AsyncClient() as client:
-            response = await client.get(url, headers=self._auth_header, timeout=DOWNLOAD_TIMEOUT_SECONDS)
+            async with client.stream('GET', url, headers=self._auth_header, timeout=DOWNLOAD_TIMEOUT_SECONDS) as response:
+                if response.status_code in (403, 404):
+                    raise ServiceError('SOURCE_NOT_FOUND')
+                self._check_response(response, 200, 'SOURCE_DOWNLOAD_FAILED')
 
-        if response.status_code in (403, 404):
-            raise ServiceError('SOURCE_NOT_FOUND')
-        self._check_response(response, 200, 'SOURCE_DOWNLOAD_FAILED')
-
-        return response.content
+                # Keep the PDF buffer separate from HTTPX response cycles.
+                with io.BytesIO() as buffer:
+                    async for chunk in response.aiter_bytes():
+                        buffer.write(chunk)
+                    return buffer.getvalue()
 
     async def resolve_latest_version(self, content_document_id: str) -> str:
         validate_salesforce_id(content_document_id)
@@ -78,18 +82,20 @@ class SalesforceFilesClient:
         if opts.first_publish_location_id:
             metadata['FirstPublishLocationId'] = opts.first_publish_location_id
 
-        multipart_files = {
-            'entity_content': (None, json.dumps(metadata), 'application/json'),
-            'VersionData': (opts.file_name, data, 'application/pdf'),
-        }
+        # HTTPX may retain the request after upload; close its PDF buffer explicitly.
+        with io.BytesIO(data) as upload_buffer:
+            multipart_files = {
+                'entity_content': (None, json.dumps(metadata), 'application/json'),
+                'VersionData': (opts.file_name, upload_buffer, 'application/pdf'),
+            }
 
-        async with httpx.AsyncClient() as client:
-            response = await client.post(
-                f'{self._base_url}/sobjects/ContentVersion',
-                headers=self._auth_header,
-                files=multipart_files,
-                timeout=UPLOAD_TIMEOUT_SECONDS,
-            )
+            async with httpx.AsyncClient() as client:
+                response = await client.post(
+                    f'{self._base_url}/sobjects/ContentVersion',
+                    headers=self._auth_header,
+                    files=multipart_files,
+                    timeout=UPLOAD_TIMEOUT_SECONDS,
+                )
 
         self._check_response(response, 201, 'SF_UPLOAD_FAILED')
 

@@ -19,6 +19,8 @@ class FakeResponse:
 
 class FakeAsyncClient:
     last_post = None
+    last_pdf_bytes = None
+    fail_post = False
 
     async def __aenter__(self):
         return self
@@ -28,23 +30,38 @@ class FakeAsyncClient:
 
     async def post(self, url, **kwargs):
         FakeAsyncClient.last_post = (url, kwargs)
+        pdf_buffer = kwargs['files']['VersionData'][1]
+        assert not pdf_buffer.closed
+        FakeAsyncClient.last_pdf_bytes = pdf_buffer.read()
+        if self.fail_post:
+            raise httpx.WriteError('Synthetic upload failure')
         return FakeResponse()
 
 
-def test_upload_content_version_uses_httpx_multipart(monkeypatch):
+@pytest.mark.parametrize('upload_fails', [False, True])
+def test_upload_content_version_uses_httpx_multipart(monkeypatch, upload_fails):
     client = SalesforceFilesClient(SalesforceContext('https://example.my.salesforce.com', 'token', '60.0'))
 
     async def get_content_document_id(content_version_id):
         assert content_version_id == '068000000000001AAA'
+        assert FakeAsyncClient.last_post[1]['files']['VersionData'][1].closed
         return '069000000000001AAA'
 
+    monkeypatch.setattr(FakeAsyncClient, 'fail_post', upload_fails)
     monkeypatch.setattr(sf_client_module.httpx, 'AsyncClient', FakeAsyncClient)
     monkeypatch.setattr(client, '_get_content_document_id', get_content_document_id)
 
-    result = asyncio.run(client.upload_content_version(
+    call = client.upload_content_version(
         b'%PDF-test-bytes',
         UploadOptions(title='Output', file_name='Output.pdf', first_publish_location_id='058000000000001AAA'),
-    ))
+    )
+    if upload_fails:
+        with pytest.raises(httpx.WriteError):
+            asyncio.run(call)
+    else:
+        result = asyncio.run(call)
+        assert result.content_version_id == '068000000000001AAA'
+        assert result.content_document_id == '069000000000001AAA'
 
     url, request = FakeAsyncClient.last_post
     metadata_part = request['files']['entity_content']
@@ -56,10 +73,45 @@ def test_upload_content_version_uses_httpx_multipart(monkeypatch):
         'PathOnClient': 'Output.pdf',
         'FirstPublishLocationId': '058000000000001AAA',
     }
-    assert pdf_part == ('Output.pdf', b'%PDF-test-bytes', 'application/pdf')
+    assert pdf_part[0] == 'Output.pdf'
+    assert pdf_part[1].closed
+    assert pdf_part[2] == 'application/pdf'
+    assert FakeAsyncClient.last_pdf_bytes == b'%PDF-test-bytes'
     assert request['headers'] == {'Authorization': 'Bearer token'}
-    assert result.content_version_id == '068000000000001AAA'
-    assert result.content_document_id == '069000000000001AAA'
+
+
+@pytest.mark.parametrize('read_fails', [False, True])
+def test_download_streams_without_caching_pdf_on_response(monkeypatch, read_fails):
+    class PdfStream(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self):
+            yield b'%PDF-'
+            if read_fails:
+                raise httpx.ReadError('Synthetic download failure')
+            yield b'test-bytes'
+
+        async def aclose(self):
+            self.closed = True
+
+    stream = PdfStream()
+    response = httpx.Response(200, stream=stream)
+    original_client = httpx.AsyncClient
+    transport = httpx.MockTransport(lambda request: response)
+    monkeypatch.setattr(sf_client_module.httpx, 'AsyncClient', lambda: original_client(transport=transport))
+    client = SalesforceFilesClient(SalesforceContext('https://example.my.salesforce.com', 'synthetic-token', '60.0'))
+
+    call = client.download_version_data('068000000000001AAA')
+    if read_fails:
+        with pytest.raises(httpx.ReadError):
+            asyncio.run(call)
+    else:
+        assert asyncio.run(call) == b'%PDF-test-bytes'
+
+    assert stream.closed
+    assert response.is_closed
+    with pytest.raises(httpx.ResponseNotRead):
+        _ = response.content
 
 
 @pytest.mark.parametrize('operation,status,body,code', [
