@@ -16,9 +16,6 @@ log = logging.getLogger(__name__)
 
 class SegmentInput(BaseModel):
     documentType: str
-    sourceInstitution: Optional[str] = None
-    namedParty: Optional[str] = None
-    instanceLabel: Optional[str] = None
     pages: List[int]   # 1-based absolute page numbers
     fileName: str      # already built by Apex
 

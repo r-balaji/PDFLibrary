@@ -203,6 +203,7 @@ def test_chunks_route_uses_max_chunk_bytes_when_present(monkeypatch):
 
 
 def test_splits_route_uploads_moves_and_links_outputs(monkeypatch):
+    assert set(splits_module.SegmentInput.model_fields) == {'documentType', 'pages', 'fileName'}
     FakeSplitsSalesforceClient.uploads = []
     FakeSplitsSalesforceClient.moves = []
     FakeSplitsSalesforceClient.links = []
