@@ -12,7 +12,7 @@ The Salesforce side owns classification, orchestration, job records, Prompt Buil
 4. Upload generated PDFs back to Salesforce as `ContentVersion` records.
 5. Optionally move outputs into a `ContentFolder` and link outputs to a Salesforce record.
 
-The service never needs a browser session and never receives large PDF bytes from Apex. Apex sends IDs, metadata, and a short-lived Salesforce access token.
+The service runs without a browser and never receives large PDF bytes directly from Apex. Apex sends IDs, metadata, and the running user's full Salesforce session token in `sfAccessToken`.
 
 ## 2. Big picture
 
@@ -21,11 +21,12 @@ Salesforce Apex
   |
   | POST /v1/chunks or /v1/splits
   | Authorization: Bearer <PDF_SERVICE_API_KEY>
-  | Body: job id, ContentVersion id, Salesforce instance URL, access token, metadata
+  | Body: job id, ContentVersion id, Salesforce instance URL, full user session token, metadata
   v
 FastAPI service
   |
   | GET /services/data/vXX.X/sobjects/ContentVersion/<id>/VersionData
+  | Authorization: Bearer <sfAccessToken>
   v
 Salesforce Files
   |
@@ -38,6 +39,7 @@ pikepdf in memory
 Salesforce Files
   |
   | POST /services/data/vXX.X/sobjects/ContentVersion
+  | Authorization: Bearer <sfAccessToken>
   v
 FastAPI service returns new ContentVersion and ContentDocument IDs to Apex
 ```
@@ -49,9 +51,17 @@ There are two auth layers:
 | Layer | Purpose |
 |---|---|
 | `Authorization: Bearer <PDF_SERVICE_API_KEY>` | Lets the service reject unknown callers. Configure this shared secret in Render and Salesforce. |
-| `sfAccessToken` in the JSON body | Lets the service call back into the caller's Salesforce org for Files REST operations. The token should be short-lived and scoped to the running Salesforce context. |
+| `sfAccessToken` in the JSON body | The running user's complete Salesforce session ID, obtained through `UserInfo.getSessionId()` and forwarded unchanged. It authenticates the service's Salesforce identity and Files API calls as that user. |
 
 `/` and `/healthz` are public. `/v1/chunks` and `/v1/splits` require the service API key.
+
+**The user's full Salesforce session token is sent to the external PDF service over HTTPS.** It is not a file-specific or job-specific credential. Only the token is forwarded, not the user's password or browser cookies. The Named Credential's PDF service API key is a separate credential and does not replace or restrict this Salesforce session.
+
+The token retains the originating session's permissions, OAuth scopes where applicable, and Salesforce session restrictions. Although the service uses it only for identity verification and Files operations, the token itself is not reduced to those operations. The service does not create a shorter-lived replacement or change the running user; Salesforce controls expiry and revocation.
+
+Before any file operation, the service verifies the token through Salesforce's fixed login/test user-info endpoint and requires the returned My Domain to match `sfInstanceUrl`. Redirects and mismatches are rejected. This verifies the destination org; it does not reduce the session token's privileges.
+
+The application keeps the token in process memory, does not persist it to files or a database, and does not log raw exception traces or HTTP-client debug traces. The deployment owner must separately verify that AWS runtime, proxy, and tracing logs do not capture request bodies, `sfAccessToken`, or authentication headers. The runtime handling the full session token is part of the credential's trust boundary.
 
 ## 4. `/v1/chunks`
 
@@ -64,7 +74,7 @@ Use this before AI classification when the source file is too large for a single
   "jobId": "a01...",
   "sourceContentVersionId": "068...",
   "sfInstanceUrl": "https://example.my.salesforce.com",
-  "sfAccessToken": "00D...",
+  "sfAccessToken": "<RUNNING_USER_SALESFORCE_SESSION_ID>",
   "sfApiVersion": "60.0",
   "libraryId": "058...",
   "maxChunkBytes": 10485760,
@@ -118,7 +128,7 @@ Use this after classification and segment merging, when Apex knows which absolut
   "jobId": "a01...",
   "sourceContentVersionId": "068...",
   "sfInstanceUrl": "https://example.my.salesforce.com",
-  "sfAccessToken": "00D...",
+  "sfAccessToken": "<RUNNING_USER_SALESFORCE_SESSION_ID>",
   "sfApiVersion": "60.0",
   "libraryId": "058...",
   "targetFolderId": "05H...",

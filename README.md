@@ -6,7 +6,15 @@ This repo is the external PDF worker for the Salesforce AI Document Splitter flo
 
 ## Why this exists
 
-Apex cannot copy arbitrary pages out of an existing PDF, and pushing PDF bytes through Apex callouts runs into practical payload limits. This service keeps Apex requests small: Apex sends IDs, a short-lived Salesforce access token, and split metadata; the service downloads and uploads the bytes directly from Salesforce Files.
+Apex cannot copy arbitrary pages out of an existing PDF, and pushing PDF bytes through Apex callouts runs into practical payload limits. This service keeps Apex requests small: Apex sends IDs, the running user's full Salesforce session ID, and split metadata; the service downloads and uploads the bytes directly from Salesforce Files.
+
+## Salesforce Session Handling
+
+**The PDF service receives the running user's complete Salesforce session token.** Apex obtains it through `UserInfo.getSessionId()` and sends it unchanged in the JSON field `sfAccessToken` over HTTPS. This is the session token, not the user's password or browser cookies. It is separate from the PDF service API key injected into the incoming `Authorization` header by the Named Credential.
+
+The session token is not restricted to a particular PDF, file, or job. It retains the originating session's permissions, OAuth scopes where applicable, and Salesforce session restrictions. The service uses it for identity verification and Salesforce Files operations, but that usage does not reduce the token's access. The service does not issue a shorter-lived or reduced-permission replacement; Salesforce controls session expiry and revocation. The PDF runtime must therefore be trusted to handle this credential.
+
+The application holds the token in process memory and does not persist it to files or a database. Application logging uses controlled messages rather than raw exception traces, and HTTP-client debug traces are disabled. Deployment owners must separately verify that infrastructure, proxy, and tracing logs do not capture `sfAccessToken`, request bodies, or authentication headers.
 
 ## Endpoints
 
