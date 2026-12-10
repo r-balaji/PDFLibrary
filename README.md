@@ -105,6 +105,8 @@ a time to reduce peak memory.
 
 Application errors are logged as controlled messages and error codes without raw exception text or tracebacks. HTTPX and httpcore debug traces stay disabled even when `LOG_LEVEL=debug`, because those traces can expose authentication headers. Request-body/header logging configured in AWS or other infrastructure must be checked separately.
 
+`ContentVersion` uploads retry only when Salesforce returns HTTP 400 with a non-empty error array containing only `UNABLE_TO_LOCK_ROW`. There are at most three attempts, with 1- and 2-second waits plus up to 0.25 seconds of jitter. Each attempt uses a fresh multipart buffer containing the complete PDF; buffers close before waiting. The same upload helper is used for chunks and final splits. Other errors and uncertain outcomes such as timeouts are not retried. If all attempts remain locked, the existing controlled `SF_UPLOAD_FAILED` response is returned. Retry logs contain only the error code and attempt count, not tokens or raw Salesforce response bodies.
+
 This is an in-process wait, not a durable queue. Large bursts can still exceed
 caller or gateway timeouts. An upload can also succeed before a later step
 fails, so retrying a whole request can create duplicate files. Size the instance

@@ -159,6 +159,78 @@ def test_upload_content_version_uses_httpx_multipart(monkeypatch, upload_fails):
     assert request['headers'] == {'Authorization': 'Bearer token'}
 
 
+@pytest.mark.parametrize('statuses,succeeds', [([400, 201], True), ([400, 400, 201], True), ([400, 400, 400], False)])
+def test_upload_retries_only_record_locks_with_fresh_pdf_buffers(monkeypatch, caplog, statuses, succeeds):
+    uploads = []
+    buffers = []
+    delays = []
+    confirmed = []
+    token = 'SYNTHETIC_UPLOAD_SESSION'
+    data = b'%PDF-complete-synthetic-payload'
+
+    class RetryClient(FakeAsyncClient):
+        async def post(self, url, **kwargs):
+            buffer = kwargs['files']['VersionData'][1]
+            assert not buffer.closed
+            buffers.append(buffer)
+            uploads.append((buffer.read(), kwargs['files']['entity_content'][1]))
+            status = statuses[len(uploads) - 1]
+            body = {'id': '068000000000001AAA'} if status == 201 else [{'errorCode': 'UNABLE_TO_LOCK_ROW', 'message': f'PRIVATE_DIAGNOSTIC {token}'}]
+            return httpx.Response(status, json=body)
+
+    async def sleep(delay):
+        assert buffers[-1].closed
+        delays.append(delay)
+
+    async def confirm(content_version_id):
+        confirmed.append(content_version_id)
+        return '069000000000001AAA'
+
+    monkeypatch.setattr(sf_client_module.httpx, 'AsyncClient', RetryClient)
+    monkeypatch.setattr(sf_client_module.asyncio, 'sleep', sleep)
+    monkeypatch.setattr(sf_client_module.random, 'uniform', lambda lower, upper: 0.125)
+    client = SalesforceFilesClient(SalesforceContext('https://example.my.salesforce.com', token, '60.0'))
+    monkeypatch.setattr(client, '_get_content_document_id', confirm)
+    call = client.upload_content_version(data, UploadOptions('Output', 'Output.pdf', '058000000000001AAA'))
+    if succeeds:
+        result = asyncio.run(call)
+        assert result.content_document_id == '069000000000001AAA'
+    else:
+        with pytest.raises(ServiceError) as caught:
+            asyncio.run(call)
+        assert caught.value.code == 'SF_UPLOAD_FAILED'
+
+    assert len(uploads) == len(statuses)
+    assert [content for content, _ in uploads] == [data] * len(statuses)
+    assert len({id(buffer) for buffer in buffers}) == len(statuses)
+    assert all(buffer.closed for buffer in buffers)
+    assert all(json.loads(metadata) == {'Title': 'Output', 'PathOnClient': 'Output.pdf', 'FirstPublishLocationId': '058000000000001AAA'} for _, metadata in uploads)
+    assert delays == [1.125, 2.125][:len(statuses) - 1]
+    assert confirmed == (['068000000000001AAA'] if succeeds else [])
+    assert token not in caplog.text
+    assert 'PRIVATE_DIAGNOSTIC' not in caplog.text
+    assert 'UNABLE_TO_LOCK_ROW' in caplog.text
+
+
+@pytest.mark.parametrize('error_type', [httpx.ReadTimeout, httpx.WriteError, httpx.ConnectError])
+def test_upload_does_not_retry_uncertain_transport_failures(monkeypatch, error_type):
+    calls = []
+    buffers = []
+
+    class FailedClient(FakeAsyncClient):
+        async def post(self, url, **kwargs):
+            calls.append(url)
+            buffers.append(kwargs['files']['VersionData'][1])
+            raise error_type('Synthetic transport failure')
+
+    monkeypatch.setattr(sf_client_module.httpx, 'AsyncClient', FailedClient)
+    client = SalesforceFilesClient(SalesforceContext('https://example.my.salesforce.com', 'synthetic-token', '60.0'))
+    with pytest.raises(error_type):
+        asyncio.run(client.upload_content_version(b'%PDF-synthetic', UploadOptions('Output', 'Output.pdf')))
+    assert len(calls) == 1
+    assert buffers[0].closed
+
+
 @pytest.mark.parametrize('read_fails', [False, True])
 def test_download_streams_without_caching_pdf_on_response(monkeypatch, read_fails):
     class PdfStream(httpx.AsyncByteStream):
@@ -200,8 +272,16 @@ def test_download_streams_without_caching_pdf_on_response(monkeypatch, read_fail
     ('download', 500, 'PRIVATE_DIAGNOSTIC', 'SOURCE_DOWNLOAD_FAILED'),
     ('upload', 401, 'PRIVATE_DIAGNOSTIC', 'SF_AUTH_FAILED'),
     ('upload', 400, 'PRIVATE_DIAGNOSTIC', 'SF_UPLOAD_FAILED'),
+    ('upload', 400, 'UNABLE_TO_LOCK_ROW', 'SF_UPLOAD_FAILED'),
+    ('upload', 400, '[]', 'SF_UPLOAD_FAILED'),
+    ('upload', 400, '{"errorCode":"UNABLE_TO_LOCK_ROW"}', 'SF_UPLOAD_FAILED'),
+    ('upload', 400, '["UNABLE_TO_LOCK_ROW"]', 'SF_UPLOAD_FAILED'),
+    ('upload', 400, '[{"errorCode":"INVALID_FIELD"}]', 'SF_UPLOAD_FAILED'),
+    ('upload', 400, '[{"errorCode":"UNABLE_TO_LOCK_ROW"},{"errorCode":"INVALID_FIELD"}]', 'SF_UPLOAD_FAILED'),
+    ('upload', 500, '[{"errorCode":"UNABLE_TO_LOCK_ROW"}]', 'SF_UPLOAD_FAILED'),
     ('upload', 201, 'PRIVATE_DIAGNOSTIC', 'SAVED_FILE_UNCONFIRMED'),
     ('upload', 201, '{}', 'SAVED_FILE_UNCONFIRMED'),
+    ('upload_confirm', 500, 'PRIVATE_DIAGNOSTIC', 'SAVED_FILE_UNCONFIRMED'),
     ('confirm', 200, '{"records":[]}', 'SAVED_FILE_UNCONFIRMED'),
     ('confirm', 500, 'PRIVATE_DIAGNOSTIC', 'SAVED_FILE_UNCONFIRMED'),
     ('confirm', 200, 'PRIVATE_DIAGNOSTIC', 'SAVED_FILE_UNCONFIRMED'),
@@ -209,13 +289,21 @@ def test_download_streams_without_caching_pdf_on_response(monkeypatch, read_fail
     ('link', 401, 'PRIVATE_DIAGNOSTIC', 'SF_AUTH_FAILED'),
 ])
 def test_salesforce_failures_have_safe_messages(monkeypatch, caplog, operation, status, body, code):
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        if operation == 'upload_confirm' and request.method == 'POST':
+            return httpx.Response(201, json={'id': '068000000000001AAA'})
+        return httpx.Response(status, text=body)
+
     original_client = httpx.AsyncClient
-    transport = httpx.MockTransport(lambda request: httpx.Response(status, text=body))
+    transport = httpx.MockTransport(handler)
     monkeypatch.setattr(sf_client_module.httpx, 'AsyncClient', lambda: original_client(transport=transport))
     client = SalesforceFilesClient(SalesforceContext('https://example.my.salesforce.com', 'synthetic-token', '60.0'))
     if operation == 'download':
         call = client.download_version_data('068000000000001AAA')
-    elif operation == 'upload':
+    elif operation in ('upload', 'upload_confirm'):
         call = client.upload_content_version(b'%PDF-test', UploadOptions('Output', 'Output.pdf'))
     elif operation == 'confirm':
         call = client._get_content_document_id('068000000000002AAA')
@@ -228,6 +316,7 @@ def test_salesforce_failures_have_safe_messages(monkeypatch, caplog, operation, 
     assert caught.value.detail == ERRORS[code][1]
     assert 'PRIVATE_DIAGNOSTIC' not in caught.value.detail
     assert 'PRIVATE_DIAGNOSTIC' not in caplog.text
+    assert len(calls) == (2 if operation == 'upload_confirm' else 1)
 
 
 @pytest.mark.parametrize('has_members', [True, False])

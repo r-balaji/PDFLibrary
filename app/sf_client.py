@@ -1,6 +1,8 @@
+import asyncio
 import io
 import json
 import logging
+import random
 import re
 from dataclasses import dataclass
 from urllib.parse import urlsplit
@@ -13,6 +15,7 @@ from .errors import ServiceError
 QUERY_TIMEOUT_SECONDS = 30.0
 DOWNLOAD_TIMEOUT_SECONDS = 60.0
 UPLOAD_TIMEOUT_SECONDS = 120.0
+UPLOAD_LOCK_RETRY_DELAYS_SECONDS = (1.0, 2.0)
 SALESFORCE_ID_PATTERN = re.compile(r'[A-Za-z0-9]{15}(?:[A-Za-z0-9]{3})?')
 SALESFORCE_HOST_PATTERN = re.compile(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+my\.salesforce\.com')
 PRODUCTION_IDENTITY_URL = 'https://login.salesforce.com/services/oauth2/userinfo'
@@ -39,6 +42,21 @@ def validate_salesforce_id(record_id: str, error_code: str = 'INVALID_REQUEST') 
     if not isinstance(record_id, str) or SALESFORCE_ID_PATTERN.fullmatch(record_id) is None:
         raise ServiceError(error_code)
     return record_id
+
+
+def _is_upload_lock_error(response: httpx.Response) -> bool:
+    if response.status_code != 400:
+        return False
+    try:
+        errors = response.json()
+    except ValueError:
+        return False
+    if not isinstance(errors, list) or not errors:
+        return False
+    for error in errors:
+        if not isinstance(error, dict) or error.get('errorCode') != 'UNABLE_TO_LOCK_ROW':
+            return False
+    return True
 
 
 @dataclass
@@ -120,20 +138,28 @@ class SalesforceFilesClient:
         if opts.first_publish_location_id:
             metadata['FirstPublishLocationId'] = opts.first_publish_location_id
 
-        # HTTPX may retain the request after upload; close its PDF buffer explicitly.
-        with io.BytesIO(data) as upload_buffer:
-            multipart_files = {
-                'entity_content': (None, json.dumps(metadata), 'application/json'),
-                'VersionData': (opts.file_name, upload_buffer, 'application/pdf'),
-            }
-
-            async with httpx.AsyncClient() as client:
-                response = await client.post(
-                    f'{self._base_url}/sobjects/ContentVersion',
-                    headers=self._auth_header,
-                    files=multipart_files,
-                    timeout=UPLOAD_TIMEOUT_SECONDS,
-                )
+        max_attempts = len(UPLOAD_LOCK_RETRY_DELAYS_SECONDS) + 1
+        async with httpx.AsyncClient() as client:
+            for attempt in range(max_attempts):
+                # Each attempt needs the complete PDF, and must close its buffer before waiting.
+                with io.BytesIO(data) as upload_buffer:
+                    multipart_files = {
+                        'entity_content': (None, json.dumps(metadata), 'application/json'),
+                        'VersionData': (opts.file_name, upload_buffer, 'application/pdf'),
+                    }
+                    response = await client.post(
+                        f'{self._base_url}/sobjects/ContentVersion',
+                        headers=self._auth_header,
+                        files=multipart_files,
+                        timeout=UPLOAD_TIMEOUT_SECONDS,
+                    )
+                if not _is_upload_lock_error(response):
+                    break
+                self.log.warning('Salesforce upload locked: code=UNABLE_TO_LOCK_ROW attempt=%s/%s', attempt + 1, max_attempts)
+                if attempt == max_attempts - 1:
+                    break
+                delay = UPLOAD_LOCK_RETRY_DELAYS_SECONDS[attempt] + random.uniform(0.0, 0.25)
+                await asyncio.sleep(delay)
 
         self._check_response(response, 201, 'SF_UPLOAD_FAILED')
 
