@@ -279,6 +279,80 @@ def test_splits_route_rejects_pages_outside_source(monkeypatch):
     assert response.json() == {'code': 'PAGE_RANGE_INVALID', 'detail': ERRORS['PAGE_RANGE_INVALID'][1]}
 
 
+@pytest.mark.parametrize('file_name', ['BankStatement_Chase.pdf', 'BankStatement_Chase.PDF', 'BankStatement_Chase'])
+def test_splits_route_numbers_size_limited_parts(monkeypatch, file_name):
+    FakeSplitsSalesforceClient.uploads = []
+    FakeSplitsSalesforceClient.moves = []
+    FakeSplitsSalesforceClient.links = []
+    monkeypatch.setattr(splits_module, 'SalesforceFilesClient', FakeSplitsSalesforceClient)
+    source = make_pdf(5)
+    target = len(splits_module.extract_pages(source, [5, 1]))
+    payload = error_payload('/v1/splits')
+    payload.update({'maxOutputBytes': target, 'targetFolderId': '07H000000000001AAA', 'linkToRecordId': '001000000000001AAA'})
+    payload['segments'] = [{'documentType': 'BANK_STATEMENT', 'pages': [5, 1, 4, 2], 'fileName': file_name}]
+
+    with TestClient(app) as client:
+        response = client.post('/v1/splits', headers=AUTH_HEADERS, json=payload)
+
+    assert response.status_code == 200
+    outputs = response.json()['outputs']
+    assert [output['fileName'] for output in outputs] == ['BankStatement_Chase_1.pdf', 'BankStatement_Chase_2.pdf']
+    assert [output['pages'] for output in outputs] == [[5, 1], [4, 2]]
+    assert all(output['documentType'] == 'BANK_STATEMENT' for output in outputs)
+    assert all(len(data) <= target for data, _ in FakeSplitsSalesforceClient.uploads)
+    assert [opts.title for _, opts in FakeSplitsSalesforceClient.uploads] == ['BankStatement_Chase_1', 'BankStatement_Chase_2']
+    assert len(FakeSplitsSalesforceClient.moves) == len(FakeSplitsSalesforceClient.links) == 2
+
+
+@pytest.mark.parametrize('include_small_segment', [False, True])
+def test_splits_route_rejects_an_oversized_page_before_any_upload(monkeypatch, include_small_segment):
+    FakeSplitsSalesforceClient.uploads = []
+    monkeypatch.setattr(splits_module, 'SalesforceFilesClient', FakeSplitsSalesforceClient)
+    with pikepdf.open(io.BytesIO(make_pdf(2))) as pdf, io.BytesIO() as buffer:
+        pdf.pages[1].Contents = pdf.make_stream(b'0 0 m 10 10 l S\n' * 100)
+        pdf.save(buffer)
+        source = buffer.getvalue()
+
+    async def download(self, version_id):
+        return source
+
+    monkeypatch.setattr(FakeSplitsSalesforceClient, 'download_version_data', download)
+    payload = error_payload('/v1/splits')
+    payload['maxOutputBytes'] = len(splits_module.extract_pages(source, [1]))
+    payload['segments'] = [{'documentType': 'OTHER', 'pages': [2], 'fileName': 'TooLarge.pdf'}]
+    if include_small_segment:
+        payload['segments'].insert(0, {'documentType': 'OTHER', 'pages': [1], 'fileName': 'Small.pdf'})
+    with TestClient(app) as client:
+        response = client.post('/v1/splits', headers=AUTH_HEADERS, json=payload)
+    assert response.status_code == 422
+    assert response.json() == {'code': 'PDF_PAGE_TOO_LARGE', 'detail': ERRORS['PDF_PAGE_TOO_LARGE'][1]}
+    assert FakeSplitsSalesforceClient.uploads == []
+
+
+def test_splits_route_checks_actual_generated_size_before_upload(monkeypatch):
+    FakeSplitsSalesforceClient.uploads = []
+    monkeypatch.setattr(splits_module, 'SalesforceFilesClient', FakeSplitsSalesforceClient)
+    source = make_pdf(5)
+    payload = error_payload('/v1/splits')
+    payload['maxOutputBytes'] = len(splits_module.extract_pages(source, [1]))
+    monkeypatch.setattr(splits_module, 'extract_pages', lambda *args: source)
+    with TestClient(app) as client:
+        response = client.post('/v1/splits', headers=AUTH_HEADERS, json=payload)
+    assert response.status_code == 422
+    assert response.json() == {'code': 'PDF_OUTPUT_TOO_LARGE', 'detail': ERRORS['PDF_OUTPUT_TOO_LARGE'][1]}
+    assert FakeSplitsSalesforceClient.uploads == []
+
+
+@pytest.mark.parametrize('limit', [0, -1])
+def test_splits_route_rejects_invalid_output_size(limit):
+    payload = error_payload('/v1/splits')
+    payload['maxOutputBytes'] = limit
+    with TestClient(app) as client:
+        response = client.post('/v1/splits', headers=AUTH_HEADERS, json=payload)
+    assert response.status_code == 422
+    assert response.json()['code'] == 'INVALID_REQUEST'
+
+
 def error_payload(route):
     payload = {'jobId': 'error-test', 'sourceContentVersionId': '068000000000001AAA',
                'sfInstanceUrl': 'https://example.my.salesforce.com', 'sfAccessToken': 'synthetic-token'}
@@ -495,14 +569,14 @@ def test_pdf_work_is_threaded_and_outputs_are_uploaded_one_at_a_time(monkeypatch
 
     monkeypatch.setattr(module, 'SalesforceFilesClient', OrderedClient)
     monkeypatch.setattr(module, 'extract_pages', extract)
-    if route == '/v1/chunks':
-        original_compute = module.compute_chunks_by_size
+    compute_name = 'compute_chunks_by_size' if route == '/v1/chunks' else 'compute_split_page_groups'
+    original_compute = getattr(module, compute_name)
 
-        def compute(*args):
-            assert threading.get_ident() != loop_thread[0]
-            return original_compute(*args)
+    def compute(*args):
+        assert threading.get_ident() != loop_thread[0]
+        return original_compute(*args)
 
-        monkeypatch.setattr(module, 'compute_chunks_by_size', compute)
+    monkeypatch.setattr(module, compute_name, compute)
     payload = error_payload(route)
     payload.update({'maxChunkBytes': target, 'overlap': 0})
     if route == '/v1/splits':

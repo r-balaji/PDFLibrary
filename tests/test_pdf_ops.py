@@ -5,7 +5,7 @@ import threading
 import pikepdf
 import pytest
 
-from app.pdf_ops import ChunkSpec, chunk_pdf, compute_chunks, compute_chunks_by_size, extract_pages, get_page_count, run_pdf_work, split_by_pages
+from app.pdf_ops import ChunkSpec, PdfPageTooLargeError, chunk_pdf, compute_chunks, compute_chunks_by_size, compute_split_page_groups, extract_pages, get_page_count, run_pdf_work, split_by_pages
 
 
 def make_pdf(page_count: int) -> bytes:
@@ -88,6 +88,40 @@ class TestComputeChunksBySize:
             output = extract_pages(source, page_numbers)
             assert len(output) <= target or len(page_numbers) == 1
         assert pages == list(range(1, 8))
+
+
+class TestComputeSplitPageGroups:
+    def test_keeps_an_under_limit_segment_together(self):
+        source = make_pdf(5)
+        pages = [5, 1, 4]
+        target = len(extract_pages(source, pages))
+        assert compute_split_page_groups(source, pages, target) == [pages]
+
+    def test_size_limited_parts_preserve_non_contiguous_page_order(self):
+        with pikepdf.open(io.BytesIO(make_pdf(5))) as pdf, io.BytesIO() as buffer:
+            for index, page in enumerate(pdf.pages):
+                page.MediaBox = [0, 0, 100 + index, 200]
+            pdf.save(buffer)
+            source = buffer.getvalue()
+        pages = [5, 1, 4, 2]
+        target = len(extract_pages(source, pages[:2]))
+
+        groups = compute_split_page_groups(source, pages, target)
+
+        assert groups == [[5, 1], [4, 2]]
+        actual_pages = []
+        for group in groups:
+            output = extract_pages(source, group)
+            assert len(output) <= target
+            with pikepdf.open(io.BytesIO(output)) as pdf:
+                actual_pages.extend(int(page.MediaBox[2]) for page in pdf.pages)
+        assert actual_pages == [104, 100, 103, 101]
+
+    def test_rejects_a_single_page_over_the_limit(self):
+        source = make_pdf(2)
+        target = len(extract_pages(source, [1])) - 1
+        with pytest.raises(PdfPageTooLargeError):
+            compute_split_page_groups(source, [1, 2], target)
 
 
 class TestGetPageCount:

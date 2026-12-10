@@ -1,9 +1,13 @@
 import asyncio
 import io
 from dataclasses import dataclass
-from typing import Iterable, List
+from typing import Iterable, List, Sequence
 
 import pikepdf
+
+
+class PdfPageTooLargeError(ValueError):
+    pass
 
 
 @dataclass
@@ -66,7 +70,7 @@ def compute_chunks_by_size(source_bytes: bytes, max_chunk_bytes: int, overlap: i
         chunk_index = 0
         start_page = 1
         while start_page <= total_pages:
-            end_page = _find_largest_chunk_end(source, start_page, total_pages, max_chunk_bytes)
+            end_page = _find_largest_chunk_end(source.pages, start_page, total_pages, max_chunk_bytes)
             chunks.append(ChunkSpec(chunk_index=chunk_index, start_page=start_page, end_page=end_page))
             if end_page >= total_pages:
                 break
@@ -77,11 +81,24 @@ def compute_chunks_by_size(source_bytes: bytes, max_chunk_bytes: int, overlap: i
         return chunks
 
 
-def _find_largest_chunk_end(source: pikepdf.Pdf, start_page: int, total_pages: int, max_chunk_bytes: int) -> int:
+def compute_split_page_groups(source_bytes: bytes, pages: List[int], max_output_bytes: int) -> List[List[int]]:
+    """Plan size-limited parts without changing the requested source-page order."""
+    with io.BytesIO(source_bytes) as stream, pikepdf.open(stream) as source:
+        selected_pages = [source.pages[page_number - 1] for page_number in pages]
+        groups = []
+        start_page = 1
+        while start_page <= len(selected_pages):
+            end_page = _find_largest_chunk_end(selected_pages, start_page, len(selected_pages), max_output_bytes, allow_oversized_page=False)
+            groups.append(pages[start_page - 1:end_page])
+            start_page = end_page + 1
+        return groups
+
+
+def _find_largest_chunk_end(source_pages: Sequence[pikepdf.Page], start_page: int, total_pages: int, max_chunk_bytes: int, allow_oversized_page: bool = True) -> int:
     best_end_page = start_page
     with pikepdf.Pdf.new() as candidate:
         for end_page in range(start_page, total_pages + 1):
-            candidate.pages.append(source.pages[end_page - 1])
+            candidate.pages.append(source_pages[end_page - 1])
             with io.BytesIO() as buffer:
                 candidate.save(buffer)
                 candidate_size = buffer.tell()
@@ -89,6 +106,8 @@ def _find_largest_chunk_end(source: pikepdf.Pdf, start_page: int, total_pages: i
                 return best_end_page
             best_end_page = end_page
             if candidate_size > max_chunk_bytes:
+                if not allow_oversized_page:
+                    raise PdfPageTooLargeError('A single PDF page exceeds the output size limit.')
                 return end_page
     return best_end_page
 

@@ -4,10 +4,10 @@ from typing import List, Optional
 import httpx
 import pikepdf
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from ..errors import ServiceError
-from ..pdf_ops import extract_pages, get_page_count, run_pdf_work
+from ..pdf_ops import PdfPageTooLargeError, compute_split_page_groups, extract_pages, get_page_count, run_pdf_work
 from ..sf_client import SalesforceContext, SalesforceFilesClient, UploadOptions, validate_salesforce_id
 
 router = APIRouter()
@@ -29,6 +29,7 @@ class SplitBody(BaseModel):
     libraryId: Optional[str] = None
     targetFolderId: Optional[str] = None
     linkToRecordId: Optional[str] = None
+    maxOutputBytes: int = Field(default=10_000_000, gt=0)
     segments: List[SegmentInput]
 
 
@@ -69,6 +70,7 @@ async def splits_route(body: SplitBody, request: Request):
                 if total_pages < 1:
                     raise ServiceError('PDF_NO_PAGES')
 
+                planned_segments = []
                 for seg in body.segments:
                     if not seg.pages:
                         raise ServiceError('SEGMENT_PAGES_REQUIRED')
@@ -76,11 +78,20 @@ async def splits_route(body: SplitBody, request: Request):
                     if invalid_pages:
                         raise ServiceError('PAGE_RANGE_INVALID')
 
+                    failure_code = 'PDF_OUTPUT_FAILED'
+                    page_groups = await run_pdf_work(compute_split_page_groups, source_bytes, seg.pages, body.maxOutputBytes)
+                    stem = seg.fileName[:-4] if seg.fileName.lower().endswith('.pdf') else seg.fileName
+                    for part_index, pages in enumerate(page_groups, start=1):
+                        file_name = f'{stem}_{part_index}.pdf' if len(page_groups) > 1 else seg.fileName
+                        planned_segments.append(SegmentInput(documentType=seg.documentType, pages=pages, fileName=file_name))
+
                 outputs = []
                 warnings = []
-                for seg in body.segments:
+                for seg in planned_segments:
                     failure_code = 'PDF_OUTPUT_FAILED'
                     seg_bytes = await run_pdf_work(extract_pages, source_bytes, seg.pages)
+                    if len(seg_bytes) > body.maxOutputBytes:
+                        raise ServiceError('PDF_OUTPUT_TOO_LARGE')
                     title = seg.fileName[:-4] if seg.fileName.lower().endswith('.pdf') else seg.fileName
                     failure_code = 'SF_UPLOAD_FAILED'
                     up = await sf.upload_content_version(seg_bytes, UploadOptions(
@@ -118,6 +129,9 @@ async def splits_route(body: SplitBody, request: Request):
 
     except HTTPException:
         raise
+    except PdfPageTooLargeError as exc:
+        job_log.exception('A PDF page exceeds the output size limit')
+        raise ServiceError('PDF_PAGE_TOO_LARGE') from exc
     except pikepdf.PasswordError as exc:
         job_log.exception('PDF password is required')
         raise ServiceError('PDF_PASSWORD_REQUIRED') from exc

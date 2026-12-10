@@ -17,6 +17,8 @@ ERRORS = {
     'SEGMENT_PAGES_REQUIRED': (422, 'Each document section must contain at least one page.'),
     'PAGE_RANGE_INVALID': (422, "The requested pages are outside the document's page range."),
     'PDF_OUTPUT_FAILED': (500, 'Unable to create the requested PDF documents.'),
+    'PDF_PAGE_TOO_LARGE': (422, 'A single PDF page exceeds the output size limit and cannot be split further. Reduce its size and try again.'),
+    'PDF_OUTPUT_TOO_LARGE': (422, 'The processed PDF exceeds the output size limit. Reduce its size and try again.'),
     'SF_UPLOAD_FAILED': (502, 'Unable to save the processed document to Salesforce.'),
     'SAVED_FILE_UNCONFIRMED': (502, 'Unable to confirm the saved document.'),
     'FOLDER_MOVE_FAILED': (502, 'The document was saved, but could not be moved to the requested folder.'),
