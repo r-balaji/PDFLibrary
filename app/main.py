@@ -17,6 +17,9 @@ logging.basicConfig(
     level=config.log_level.upper(),
     format='%(asctime)s %(levelname)s %(name)s %(message)s',
 )
+# HTTP client debug traces can include credential-bearing headers.
+logging.getLogger('httpx').setLevel(logging.WARNING)
+logging.getLogger('httpcore').setLevel(logging.WARNING)
 
 
 @asynccontextmanager

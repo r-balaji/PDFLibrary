@@ -3,6 +3,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -13,6 +14,25 @@ QUERY_TIMEOUT_SECONDS = 30.0
 DOWNLOAD_TIMEOUT_SECONDS = 60.0
 UPLOAD_TIMEOUT_SECONDS = 120.0
 SALESFORCE_ID_PATTERN = re.compile(r'[A-Za-z0-9]{15}(?:[A-Za-z0-9]{3})?')
+SALESFORCE_HOST_PATTERN = re.compile(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+my\.salesforce\.com')
+PRODUCTION_IDENTITY_URL = 'https://login.salesforce.com/services/oauth2/userinfo'
+SANDBOX_IDENTITY_URL = 'https://test.salesforce.com/services/oauth2/userinfo'
+
+
+def validate_salesforce_instance_url(instance_url: str) -> str:
+    if not isinstance(instance_url, str) or any(ord(char) <= 32 or ord(char) == 127 for char in instance_url):
+        raise ServiceError('SF_INSTANCE_URL_INVALID')
+    try:
+        parts = urlsplit(instance_url)
+        if (parts.scheme != 'https' or not parts.hostname
+                or SALESFORCE_HOST_PATTERN.fullmatch(parts.hostname) is None
+                or parts.username is not None or parts.password is not None
+                or parts.port not in (None, 443) or parts.path not in ('', '/')
+                or parts.query or parts.fragment or '?' in instance_url or '#' in instance_url):
+            raise ServiceError('SF_INSTANCE_URL_INVALID')
+    except ValueError as exc:
+        raise ServiceError('SF_INSTANCE_URL_INVALID') from exc
+    return f'https://{parts.hostname}'
 
 
 def validate_salesforce_id(record_id: str, error_code: str = 'INVALID_REQUEST') -> str:
@@ -47,8 +67,26 @@ class SalesforceFilesClient:
     def __init__(self, ctx: SalesforceContext, log: logging.Logger | None = None):
         self.ctx = ctx
         self.log = log or logging.getLogger(__name__)
-        self._base_url = f'{ctx.instance_url}/services/data/v{ctx.api_version}'
+        self._instance_url = validate_salesforce_instance_url(ctx.instance_url)
+        self._base_url = f'{self._instance_url}/services/data/v{ctx.api_version}'
         self._auth_header = {'Authorization': f'Bearer {ctx.access_token}'}
+
+    async def verify_org_domain(self) -> None:
+        # Authenticate only with fixed Salesforce endpoints before trusting the supplied domain.
+        identity_url = PRODUCTION_IDENTITY_URL
+        if self._instance_url.endswith(('.sandbox.my.salesforce.com', '.scratch.my.salesforce.com')):
+            identity_url = SANDBOX_IDENTITY_URL
+        async with httpx.AsyncClient() as client:
+            response = await client.get(identity_url, headers=self._auth_header, timeout=QUERY_TIMEOUT_SECONDS, follow_redirects=False)
+        self._check_response(response, 200, 'SF_ORG_VERIFICATION_FAILED')
+        try:
+            org_url = validate_salesforce_instance_url(response.json()['urls']['custom_domain'])
+        except (ValueError, KeyError, TypeError, ServiceError) as exc:
+            self.log.error('Salesforce org domain could not be verified')
+            raise ServiceError('SF_ORG_VERIFICATION_FAILED') from exc
+        if org_url != self._instance_url:
+            self.log.error('Salesforce org domain does not match the requested domain')
+            raise ServiceError('SF_ORG_DOMAIN_MISMATCH')
 
     async def download_version_data(self, content_version_id: str) -> bytes:
         validate_salesforce_id(content_version_id)
@@ -102,7 +140,7 @@ class SalesforceFilesClient:
         try:
             content_version_id = validate_salesforce_id(response.json()['id'], 'SAVED_FILE_UNCONFIRMED')
         except (ValueError, KeyError, TypeError) as exc:
-            self.log.exception('Saved file response could not be read')
+            self.log.error('Saved file response could not be read: code=SAVED_FILE_UNCONFIRMED')
             raise ServiceError('SAVED_FILE_UNCONFIRMED') from exc
         content_document_id = await self._get_content_document_id(content_version_id)
         return UploadResult(content_version_id=content_version_id, content_document_id=content_document_id)
@@ -181,7 +219,7 @@ class SalesforceFilesClient:
         try:
             return response.json()['records']
         except (ValueError, KeyError, TypeError) as exc:
-            self.log.exception('Salesforce query response could not be read')
+            self.log.error('Salesforce query response could not be read: code=%s', error_code)
             raise ServiceError(error_code) from exc
 
     def _check_response(self, response: httpx.Response, expected_status: int, error_code: str) -> None:

@@ -1,5 +1,6 @@
 import asyncio
 import io
+import logging
 import os
 import threading
 
@@ -20,6 +21,17 @@ import app.routes.splits as splits_module  # noqa: E402
 AUTH_HEADERS = {'Authorization': 'Bearer dev-secret'}
 
 
+@pytest.fixture(autouse=True)
+def stub_org_verification(monkeypatch):
+    original = chunks_module.SalesforceFilesClient.verify_org_domain
+
+    async def verified(self):
+        pass
+
+    monkeypatch.setattr(chunks_module.SalesforceFilesClient, 'verify_org_domain', verified)
+    return original
+
+
 @pytest.mark.parametrize('route,module', [
     ('/v1/chunks', chunks_module),
     ('/v1/splits', splits_module),
@@ -38,7 +50,44 @@ def test_processing_errors_return_generic_message(monkeypatch, caplog, route, mo
 
     assert response.status_code == 500
     assert response.json() == {'code': 'UNEXPECTED_ERROR', 'detail': ERRORS['UNEXPECTED_ERROR'][1]}
-    assert 'PRIVATE_DIAGNOSTIC' in caplog.text
+    assert 'PRIVATE_DIAGNOSTIC' not in caplog.text
+    assert 'processing failed' in caplog.text
+
+
+@pytest.mark.parametrize('route,module', [('/v1/chunks', chunks_module), ('/v1/splits', splits_module)])
+@pytest.mark.parametrize('error_type,status', [(httpx.LocalProtocolError, 502), (httpx.ReadTimeout, 504), (RuntimeError, 500)])
+def test_processing_errors_do_not_log_tokens_or_exception_causes(monkeypatch, caplog, route, module, error_type, status):
+    token = 'SYNTHETIC_SESSION_LOG_REGRESSION'
+
+    async def fail_download(self, version_id):
+        try:
+            raise ValueError(f'Illegal header value: Bearer {self.ctx.access_token!r}')
+        except ValueError as cause:
+            raise error_type('Synthetic processing failure') from cause
+
+    monkeypatch.setattr(module.SalesforceFilesClient, 'download_version_data', fail_download)
+    payload = error_payload(route)
+    payload['sfAccessToken'] = token + '\n'
+    with TestClient(app) as client:
+        response = client.post(route, headers=AUTH_HEADERS, json=payload)
+
+    assert response.status_code == status
+    assert token not in response.text
+    assert token not in caplog.text
+    assert 'Synthetic processing failure' not in caplog.text
+    records = [record for record in caplog.records if record.name.startswith('app.routes.')]
+    assert records
+    assert all(record.exc_info is None for record in records)
+
+
+def test_http_client_debug_traces_stay_disabled(caplog):
+    caplog.set_level(logging.DEBUG)
+    token = 'SYNTHETIC_HTTP_DEBUG_TOKEN'
+    for name in ('httpx', 'httpcore.connection', 'httpcore.http11', 'httpcore.http2'):
+        logging.getLogger(name).debug('Authorization: Bearer %s', token)
+    logging.getLogger('app.routes.chunks').debug('Synthetic application diagnostic')
+    assert token not in caplog.text
+    assert 'Synthetic application diagnostic' in caplog.text
 
 
 def make_pdf(page_count: int) -> bytes:
@@ -62,6 +111,9 @@ class FakeChunksSalesforceClient:
         self.ctx = ctx
         self.log = log
 
+    async def verify_org_domain(self):
+        pass
+
     async def download_version_data(self, content_version_id):
         assert content_version_id == '068000000000001AAA'
         return make_pdf(14)
@@ -83,6 +135,9 @@ class FakeSplitsSalesforceClient:
     def __init__(self, ctx, log):
         self.ctx = ctx
         self.log = log
+
+    async def verify_org_domain(self):
+        pass
 
     async def download_version_data(self, content_version_id):
         assert content_version_id == '068000000000001AAA'
@@ -362,6 +417,67 @@ def error_payload(route):
 
 
 @pytest.mark.parametrize('route,module', [('/v1/chunks', chunks_module), ('/v1/splits', splits_module)])
+@pytest.mark.parametrize('scenario,status', [('matching', 200), ('mismatched', 403), ('redirect', 502), ('unauthorized', 502), ('unavailable', 502)])
+def test_routes_verify_the_org_before_any_file_api(monkeypatch, caplog, stub_org_verification, route, module, scenario, status):
+    calls = []
+    payload = error_payload(route)
+    if scenario == 'mismatched':
+        payload['sfInstanceUrl'] = 'https://different-org.my.salesforce.com'
+
+    def handler(request):
+        calls.append(request)
+        assert request.headers['Authorization'] == 'Bearer synthetic-token'
+        if request.url.path == '/services/oauth2/userinfo':
+            assert request.url.host == 'login.salesforce.com'
+            if scenario == 'redirect':
+                return httpx.Response(302, headers={'Location': 'https://attacker.example/collect'})
+            if scenario == 'unauthorized':
+                return httpx.Response(401)
+            if scenario == 'unavailable':
+                raise httpx.ConnectError('PRIVATE_DIAGNOSTIC')
+            return httpx.Response(200, json={'urls': {'custom_domain': 'https://example.my.salesforce.com'}})
+        assert scenario == 'matching', 'File APIs must not run before successful org verification'
+        assert request.url.host == 'example.my.salesforce.com'
+        if request.url.path.endswith('/VersionData'):
+            return httpx.Response(200, content=make_pdf(1))
+        if request.method == 'POST':
+            return httpx.Response(201, json={'id': '068000000000002AAA'})
+        return httpx.Response(200, json={'records': [{'ContentDocumentId': '069000000000002AAA'}]})
+
+    monkeypatch.setattr(module.SalesforceFilesClient, 'verify_org_domain', stub_org_verification)
+    original_client = httpx.AsyncClient
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(httpx, 'AsyncClient', lambda: original_client(transport=transport))
+    with TestClient(app) as client:
+        response = client.post(route, headers=AUTH_HEADERS, json=payload)
+    assert response.status_code == status
+    assert calls[0].url.host == 'login.salesforce.com'
+    if scenario == 'matching':
+        assert len(calls) == 4
+    else:
+        assert len(calls) == 1
+        expected = {'mismatched': 'SF_ORG_DOMAIN_MISMATCH', 'redirect': 'SF_ORG_VERIFICATION_FAILED', 'unauthorized': 'SF_AUTH_FAILED', 'unavailable': 'SF_ORG_VERIFICATION_FAILED'}
+        assert response.json()['code'] == expected[scenario]
+    assert 'synthetic-token' not in caplog.text
+    assert 'PRIVATE_DIAGNOSTIC' not in caplog.text
+
+
+@pytest.mark.parametrize('route', ['/v1/chunks', '/v1/splits'])
+@pytest.mark.parametrize('url', ['http://example.my.salesforce.com', 'https://attacker.example', 'https://example.my.salesforce.com@127.0.0.1'])
+def test_routes_reject_unsafe_instance_urls_before_http(monkeypatch, route, url):
+    def unexpected_http():
+        pytest.fail('Unsafe instance URLs must be rejected before any HTTP client is created')
+
+    monkeypatch.setattr(httpx, 'AsyncClient', unexpected_http)
+    payload = error_payload(route)
+    payload['sfInstanceUrl'] = url
+    with TestClient(app) as client:
+        response = client.post(route, headers=AUTH_HEADERS, json=payload)
+    assert response.status_code == 422
+    assert response.json()['code'] == 'SF_INSTANCE_URL_INVALID'
+
+
+@pytest.mark.parametrize('route,module', [('/v1/chunks', chunks_module), ('/v1/splits', splits_module)])
 @pytest.mark.parametrize('scenario,code', [
     ('damaged', 'PDF_UNREADABLE'),
     ('password', 'PDF_PASSWORD_REQUIRED'),
@@ -372,7 +488,7 @@ def error_payload(route):
     ('output', 'PDF_OUTPUT_FAILED'),
     ('upload', 'SF_UPLOAD_FAILED'),
 ])
-def test_processing_failure_messages(monkeypatch, route, module, scenario, code):
+def test_processing_failure_messages(monkeypatch, caplog, route, module, scenario, code):
     async def download(self, version_id):
         if scenario == 'damaged':
             return b'PRIVATE_DIAGNOSTIC not a PDF'
@@ -408,6 +524,7 @@ def test_processing_failure_messages(monkeypatch, route, module, scenario, code)
     assert response.status_code == ERRORS[code][0]
     assert response.json() == {'code': code, 'detail': ERRORS[code][1]}
     assert 'PRIVATE_DIAGNOSTIC' not in response.text
+    assert 'PRIVATE_DIAGNOSTIC' not in caplog.text
     assert app.state.pdf_semaphore._value == config.worker_concurrency
 
 
@@ -510,6 +627,9 @@ def test_job_slot_covers_download_through_upload(monkeypatch, route, module, job
             def __init__(self, ctx, log):
                 pass
 
+            async def verify_org_domain(self):
+                pass
+
             async def download_version_data(self, version_id):
                 nonlocal downloads
                 downloads += 1
@@ -557,6 +677,9 @@ def test_pdf_work_is_threaded_and_outputs_are_uploaded_one_at_a_time(monkeypatch
 
     class OrderedClient:
         def __init__(self, ctx, log):
+            pass
+
+        async def verify_org_domain(self):
             pass
 
         async def download_version_data(self, version_id):

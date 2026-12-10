@@ -6,7 +6,86 @@ import pytest
 
 import app.sf_client as sf_client_module
 from app.errors import ERRORS, ServiceError
-from app.sf_client import SalesforceContext, SalesforceFilesClient, UploadOptions, validate_salesforce_id
+from app.sf_client import SalesforceContext, SalesforceFilesClient, UploadOptions, validate_salesforce_id, validate_salesforce_instance_url
+
+
+@pytest.mark.parametrize('instance_url,expected', [
+    ('https://example.my.salesforce.com', 'https://example.my.salesforce.com'),
+    ('HTTPS://Example.My.Salesforce.Com:443/', 'https://example.my.salesforce.com'),
+    ('https://example--qa.sandbox.my.salesforce.com', 'https://example--qa.sandbox.my.salesforce.com'),
+    ('https://example-dev-ed.develop.my.salesforce.com', 'https://example-dev-ed.develop.my.salesforce.com'),
+    ('https://example.scratch.my.salesforce.com/', 'https://example.scratch.my.salesforce.com'),
+])
+def test_accepts_only_salesforce_my_domain_urls(instance_url, expected):
+    assert validate_salesforce_instance_url(instance_url) == expected
+
+
+@pytest.mark.parametrize('instance_url', [
+    None, '', 'http://example.my.salesforce.com', 'https://127.0.0.1',
+    'https://169.254.169.254', 'https://localhost', 'https://attacker.example',
+    'https://example.my.salesforce.com.attacker.example',
+    'https://example.my.salesforce.com@attacker.example',
+    'https://user:password@example.my.salesforce.com',
+    'https://example.my.salesforce.com:8443', 'https://example.my.salesforce.com:invalid',
+    'https://example.my.salesforce.com/services/data', 'https://example.my.salesforce.com?redirect=1',
+    'https://example.my.salesforce.com#fragment', 'https://example.my.salesforce.com?',
+    'https://example.my.salesforce.com\n', 'https://example.my.salesforce.com\t',
+    'https://example.my.salesforce.com\\@attacker.example',
+    'https://login.salesforce.com', 'https://test.salesforce.com',
+    'https://example..my.salesforce.com', 'https://-example.my.salesforce.com',
+])
+def test_rejects_unsafe_salesforce_instance_urls(instance_url):
+    with pytest.raises(ServiceError) as caught:
+        validate_salesforce_instance_url(instance_url)
+    assert caught.value.code == 'SF_INSTANCE_URL_INVALID'
+
+
+@pytest.mark.parametrize('instance_url,identity_host', [
+    ('https://example.my.salesforce.com', 'login.salesforce.com'),
+    ('https://example--qa.sandbox.my.salesforce.com', 'test.salesforce.com'),
+    ('https://example.scratch.my.salesforce.com', 'test.salesforce.com'),
+])
+@pytest.mark.parametrize('scenario,expected_code', [
+    ('matching', None), ('mismatched', 'SF_ORG_DOMAIN_MISMATCH'),
+    ('missing', 'SF_ORG_VERIFICATION_FAILED'), ('malformed', 'SF_ORG_VERIFICATION_FAILED'),
+    ('unsafe_domain', 'SF_ORG_VERIFICATION_FAILED'), ('redirect', 'SF_ORG_VERIFICATION_FAILED'),
+    ('unauthorized', 'SF_AUTH_FAILED'), ('forbidden', 'SF_ORG_VERIFICATION_FAILED'),
+])
+def test_verifies_the_authenticated_org_domain(monkeypatch, caplog, instance_url, identity_host, scenario, expected_code):
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        assert str(request.url) == f'https://{identity_host}/services/oauth2/userinfo'
+        assert request.headers['Authorization'] == 'Bearer synthetic-identity-token'
+        if scenario == 'redirect':
+            return httpx.Response(302, headers={'Location': 'https://attacker.example/collect'})
+        if scenario in ('unauthorized', 'forbidden'):
+            return httpx.Response(401 if scenario == 'unauthorized' else 403)
+        if scenario == 'malformed':
+            return httpx.Response(200, text='PRIVATE_DIAGNOSTIC')
+        if scenario == 'missing':
+            return httpx.Response(200, json={'urls': {}})
+        domain = instance_url.upper() + '/'
+        if scenario == 'mismatched':
+            domain = 'https://different-org.my.salesforce.com'
+        if scenario == 'unsafe_domain':
+            domain = 'https://attacker.example'
+        return httpx.Response(200, json={'urls': {'custom_domain': domain}})
+
+    original_client = httpx.AsyncClient
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(sf_client_module.httpx, 'AsyncClient', lambda: original_client(transport=transport))
+    client = SalesforceFilesClient(SalesforceContext(instance_url + '/', 'synthetic-identity-token', '60.0'))
+    if expected_code:
+        with pytest.raises(ServiceError) as caught:
+            asyncio.run(client.verify_org_domain())
+        assert caught.value.code == expected_code
+    else:
+        asyncio.run(client.verify_org_domain())
+    assert len(calls) == 1
+    assert 'synthetic-identity-token' not in caplog.text
+    assert 'PRIVATE_DIAGNOSTIC' not in caplog.text
 
 
 class FakeResponse:
@@ -129,7 +208,7 @@ def test_download_streams_without_caching_pdf_on_response(monkeypatch, read_fail
     ('link', 400, 'PRIVATE_DIAGNOSTIC', 'RECORD_LINK_FAILED'),
     ('link', 401, 'PRIVATE_DIAGNOSTIC', 'SF_AUTH_FAILED'),
 ])
-def test_salesforce_failures_have_safe_messages(monkeypatch, operation, status, body, code):
+def test_salesforce_failures_have_safe_messages(monkeypatch, caplog, operation, status, body, code):
     original_client = httpx.AsyncClient
     transport = httpx.MockTransport(lambda request: httpx.Response(status, text=body))
     monkeypatch.setattr(sf_client_module.httpx, 'AsyncClient', lambda: original_client(transport=transport))
@@ -148,6 +227,7 @@ def test_salesforce_failures_have_safe_messages(monkeypatch, operation, status, 
     assert caught.value.status_code == ERRORS[code][0]
     assert caught.value.detail == ERRORS[code][1]
     assert 'PRIVATE_DIAGNOSTIC' not in caught.value.detail
+    assert 'PRIVATE_DIAGNOSTIC' not in caplog.text
 
 
 @pytest.mark.parametrize('has_members', [True, False])

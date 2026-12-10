@@ -16,6 +16,10 @@ All endpoints except `/` and `/healthz` require:
 Authorization: Bearer <PDF_SERVICE_API_KEY>
 ```
 
+`sfInstanceUrl` must be an HTTPS Salesforce My Domain URL under `.my.salesforce.com`. IP addresses, other domains, embedded credentials, custom ports, paths, queries, and fragments are rejected before the Salesforce token is sent.
+
+Before contacting the supplied domain, each request verifies the same token with Salesforce's fixed `https://login.salesforce.com/services/oauth2/userinfo` endpoint, or `https://test.salesforce.com/services/oauth2/userinfo` for sandbox and scratch My Domains. Redirects are not followed. The authenticated response's `urls.custom_domain` must match `sfInstanceUrl`; otherwise no file APIs are called. No customer-domain list, additional credentials, or change of Salesforce user is required. Identity responses are not logged or persisted. Sessions that cannot use the identity endpoint are rejected rather than bypassing this check.
+
 ### `POST /v1/chunks`
 
 Downloads a source `ContentVersion`, splits it into chunks, uploads each chunk as a new `ContentVersion`, and returns the new file IDs plus the page offset for each chunk.
@@ -90,6 +94,8 @@ The job limit is acquired before downloading a PDF and held until its outputs
 finish uploading. Waiting requests do not download their source files yet.
 PDF work runs off the event loop, and outputs are created and uploaded one at
 a time to reduce peak memory.
+
+Application errors are logged as controlled messages and error codes without raw exception text or tracebacks. HTTPX and httpcore debug traces stay disabled even when `LOG_LEVEL=debug`, because those traces can expose authentication headers. Request-body/header logging configured in AWS or other infrastructure must be checked separately.
 
 This is an in-process wait, not a durable queue. Large bursts can still exceed
 caller or gateway timeouts. An upload can also succeed before a later step

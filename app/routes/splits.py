@@ -55,13 +55,15 @@ async def splits_route(body: SplitBody, request: Request):
     )
     sf = SalesforceFilesClient(ctx, job_log)
 
-    failure_code = 'SOURCE_DOWNLOAD_FAILED'
+    failure_code = 'SF_ORG_VERIFICATION_FAILED'
     try:
         for record_id in (body.sourceContentVersionId, body.libraryId, body.targetFolderId, body.linkToRecordId):
             if record_id is not None:
                 validate_salesforce_id(record_id)
         async with request.app.state.pdf_semaphore:
             try:
+                await sf.verify_org_domain()
+                failure_code = 'SOURCE_DOWNLOAD_FAILED'
                 source_bytes = await sf.download_version_data(body.sourceContentVersionId)
                 if len(source_bytes) > config.max_source_bytes:
                     raise ServiceError('SOURCE_TOO_LARGE')
@@ -130,21 +132,21 @@ async def splits_route(body: SplitBody, request: Request):
     except HTTPException:
         raise
     except PdfPageTooLargeError as exc:
-        job_log.exception('A PDF page exceeds the output size limit')
+        job_log.error('A PDF page exceeds the output size limit')
         raise ServiceError('PDF_PAGE_TOO_LARGE') from exc
     except pikepdf.PasswordError as exc:
-        job_log.exception('PDF password is required')
+        job_log.error('PDF password is required')
         raise ServiceError('PDF_PASSWORD_REQUIRED') from exc
     except pikepdf.PdfError as exc:
-        job_log.exception('Source PDF could not be read')
+        job_log.error('Source PDF could not be read')
         raise ServiceError('PDF_UNREADABLE') from exc
     except httpx.TimeoutException as exc:
-        job_log.exception('Salesforce connection timed out')
+        job_log.error('Salesforce connection timed out')
         raise ServiceError('CONNECTION_TIMEOUT') from exc
     except httpx.RequestError as exc:
-        job_log.exception('Salesforce connection failed')
+        job_log.error('Salesforce connection failed: code=%s', failure_code)
         raise ServiceError(failure_code) from exc
     except Exception as exc:
-        job_log.exception('PDF split processing failed')
         code = 'PDF_OUTPUT_FAILED' if failure_code == 'PDF_OUTPUT_FAILED' else 'UNEXPECTED_ERROR'
+        job_log.error('PDF split processing failed: code=%s', code)
         raise ServiceError(code) from exc
